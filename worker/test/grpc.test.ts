@@ -26,7 +26,7 @@ beforeAll(async () => {
       NP_OVERRIDES_PATH: "/o/a,/o/b",
       FIXTURE_INHERITED: "from-the-worker",
       FIXTURE_LOG: ranLog,
-      // No platform at all: link mode fails closed before any request (NO_CREDENTIALS).
+      // No platform and no link role account: the S3 browser's actions are left alone without a request.
       NP_API_KEY: "",
       NP_API_URL: "http://127.0.0.1:9",
     },
@@ -69,20 +69,27 @@ describe("over the agent's gRPC protocol", () => {
     expect(streamed.map((output) => output.stderr).join("")).toContain("tofu apply failed");
   });
 
-  test("a catalog execution of s3_browser is the worker's: it fails closed without an API key, and bash never runs", async () => {
+  test("an S3 browser link action is the worker's: without a link role account it is left alone, and bash never runs", async () => {
     const before = ran();
-    const response = await plugin.execute({ notification: { id: "exec-1", action: "catalog:action:create", slug: "list-objects", input: { link_id: "lnk-1" }, specification: { slug: "s3_browser" }, entity: { application_id: "4" } } });
+    for (const slug of ["list-objects", "delete-object"]) {
+      const response = await plugin.execute({ notification: { id: "act-1", action: "service:action:create", slug: `${slug}-connect`, specification: { id: "as-1", slug }, service: { id: "svc-1", specification: { slug: "aws-s3-bucket" } }, link: { id: "lnk-1" }, parameters: { key: "a.txt" } } });
+      expect(response.result).toMatchObject({ success: true, exitCode: 0 });
+      expect(JSON.parse((response.result?.data as { stdout: string }).stdout)).toMatchObject({ action_id: "act-1", status: "ignored", code: "LINK_ROLE_NOT_CONFIGURED" });
+    }
     expect(ran()).toBe(before);
-    expect(response.result).toMatchObject({ success: false, errorCode: "NO_CREDENTIALS", exitCode: 1 });
   });
 
-  test("the old agent-identity shapes go to bash, never to S3", async () => {
+  test("the old agent-identity and catalog shapes go to bash, never to S3", async () => {
     const before = ran();
-    for (const document of [{ action: "list-objects", service_id: "svc-1" }, { notification: { action: "catalog:action:create", slug: "list-objects", input: {}, entity: { bucket_name: "b", region: "us-east-1" }, specification: { slug: "aws-s3-bucket" } } }]) {
+    for (const document of [
+      { action: "list-objects", service_id: "svc-1" },
+      { notification: { action: "catalog:action:create", slug: "list-objects", input: {}, entity: { bucket_name: "b", region: "us-east-1" }, specification: { slug: "aws-s3-bucket" } } },
+      { notification: { id: "exec-1", action: "catalog:action:create", slug: "list-objects", input: { link_id: "lnk-1" }, specification: { slug: "s3_browser" }, entity: { application_id: "4" } } },
+    ]) {
       const response = await plugin.execute(document);
       expect(response.result).toMatchObject({ success: true, exitCode: 0, data: { exitCode: 0 } });
     }
-    expect(ran()).toBe(before + 2);
+    expect(ran()).toBe(before + 3);
   });
 
   test("the IMDS guard of the S3 browser does not reach bash's environment", async () => {

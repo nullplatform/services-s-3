@@ -69,10 +69,11 @@ resource "aws_iam_user_policy" "link" {
 }
 
 # ---------------------------------------------------------------------------
-# IAM role per link, for the S3 browser only, and only while the link's
-# browser_enabled is true (browser_role): a link whose explorer is off has no role.
-# Only the exact role ARNs in trusted_principal_arns (the S3 browser worker) can
-# assume it, never the application, and it carries the same bucket policy as the user.
+# IAM role per link, for the S3 browser only (browser_role). The scripts ask for it
+# on every link while the installation configures trusted_principal_arns, and not
+# while that list is empty: there is no per-link switch. Only the exact role ARNs in
+# trusted_principal_arns (the S3 browser worker) can assume it, never the
+# application, and it carries the same bucket policy as the user.
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "link_trust" {

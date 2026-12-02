@@ -55,8 +55,28 @@
         "message": {
           "type": "string",
           "title": "Message"
+        },
+        "claim": {
+          "type": "string",
+          "title": "Claim",
+          "description": "The worker run that took the action (a random id): only the run whose claim is still stored reports its result."
+        },
+        "error": {
+          "type": "object",
+          "title": "Error",
+          "description": "Set when the delete failed: the worker's code (the message says what happened).",
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "type": "string"
+            }
+          }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "values": {}
   }

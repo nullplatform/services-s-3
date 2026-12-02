@@ -1,14 +1,15 @@
 # AWS S3 Service
 
-Nullplatform **dependency service** that provisions and manages an Amazon S3 bucket on AWS. Each application link creates a dedicated IAM user + access key with scoped S3 permissions, so apps authenticate with standard AWS credentials (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`). While the link's S3 browser is on (`browser_enabled`), the link also has an IAM role with the same permissions that only the configured trusted role, the S3 browser worker's, can assume; the browser reaches the bucket only through it, never with the application's key.
+Nullplatform **dependency service** that provisions and manages an Amazon S3 bucket on AWS. Each application link creates a dedicated IAM user + access key with scoped S3 permissions, so apps authenticate with standard AWS credentials (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`). While the installation configures the S3 browser worker's role as trusted (`link_role_trusted_principals`), every link also has an IAM role with the same permissions that only that role can assume; the browser reaches the bucket only through it, never with the application's key. The S3 browser itself is six custom actions of the link (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`, `delete-object`) that the image's worker runs through that role; it does not use the nullplatform catalog.
 
 The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo open for future S3-related services.
 
 ## What It Does
 
 - Provisions an S3 bucket via OpenTofu (versioning, server-side encryption, public access block, optional server access logs to a separate bucket)
-- Creates a dedicated IAM user per link with an inline policy scoped to the bucket (and optional path prefix), and, only while the link's `browser_enabled` is true, a dedicated IAM role with the same policy for the S3 browser
-- Exposes `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` per link (each linked app gets its own IAM user), plus `BUCKET_NAME` / `BUCKET_ARN` / `BUCKET_REGION` from the service itself. The link's role is not exposed to the app credentials: its role is for the S3 browser worker, and the app cannot assume it
+- Creates a dedicated IAM user per link with an inline policy scoped to the bucket (and optional path prefix), and, while the installation configures who may assume it (`link_role_trusted_principals`), a dedicated IAM role with the same policy for the S3 browser. There is no per-link switch: every link can be browsed
+- Exposes `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` per link (each linked app gets its own IAM user), plus `BUCKET_NAME` / `BUCKET_ARN` / `BUCKET_REGION` from the service itself. The link's role is not exposed to the app credentials: its role is for the S3 browser's link actions, which the image's worker runs, and the app cannot assume it
+- Declares the S3 browser's six custom link actions (`specs/links/connect/actions/`). The image's worker runs them through the link's role, checks the user who created each one against the link's own permissions, and seals every read's result to the browser tab that asked for it
 - Stores per-instance OpenTofu state in a dedicated bucket (`np-service-<SERVICE_ID>`) with native S3 locking (`use_lockfile=true`)
 
 ## Repository Layout
@@ -18,7 +19,8 @@ The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo ope
 ├── aws-s3-bucket/
 │   ├── specs/
 │   │   ├── service-spec.json.tpl   # Service schema (attributes user sees)
-│   │   └── links/connect.json.tpl  # Link schema (access_level, path_prefix, browser_enabled)
+│   │   ├── links/connect.json.tpl  # Link schema (access_level, path_prefix)
+│   │   └── links/connect/actions/  # The S3 browser's six custom link actions (run by the worker, not by a workflow)
 │   ├── deployment/                 # OpenTofu module: S3 bucket + versioning + encryption
 │   ├── permissions/                # OpenTofu module: IAM user or role + scoped policy (per link)
 │   ├── specs/requirements/aws/     # OpenTofu module: IAM role the agent assumes for this service
@@ -27,12 +29,12 @@ The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo ope
 │   ├── entrypoint/                 # entrypoint/service/link (agent entrypoint)
 │   ├── publish/                    # OpenTofu stack: publishes the package (release workflow only)
 │   └── values.yaml                 # Static config (aws_profile for local dev, link role trust and boundary)
-├── worker/                         # The image's worker: runs the entrypoint above, and the S3 browser (worker/README.md)
+├── worker/                         # The image's worker: runs the S3 browser's link actions, and the entrypoint above for everything else (worker/README.md)
 ├── Dockerfile                      # services/s3 image: worker-bridge's runtime + aws/gomplate/tofu + the worker
 └── README.md
 ```
 
-The image's worker answers catalog executions of the `s3_browser` specification itself (the S3 browser, always through each link's IAM role) and runs `aws-s3-bucket/entrypoint/entrypoint` for everything else, exactly as worker-bridge did: see [`worker/README.md`](./worker/README.md).
+The image's worker runs the S3 browser's six link actions itself (always through each link's IAM role, with every read's result sealed to the requester) and runs `aws-s3-bucket/entrypoint/entrypoint` for everything else, exactly as worker-bridge did: see [`worker/README.md`](./worker/README.md).
 
 ## Service Configuration Parameters
 
@@ -57,7 +59,6 @@ Exposed in the nullplatform UI when creating/updating the service:
 |---|---|---|---|
 | `access_level` | enum | `read-write` | `read`, `write`, `read-write` |
 | `path_prefix` | string | `""` | Scope IAM permissions to a key prefix, read as a folder: `team-a` covers `team-a/` and below, never `team-a-secrets/` (empty = full bucket) |
-| `browser_enabled` | boolean | `false` | Lets the people who can read the link (`service:link:read`) browse the bucket from the dashboard's S3 browser, with the link's access level and path prefix. Off, the S3 browser refuses the link. Turning it on (on create or on update) creates the link's IAM role for the S3 browser; turning it off removes the role. The application's access key does not change either way |
 
 ## Service Attributes (post-create, exported as env vars)
 
@@ -76,7 +77,7 @@ Only the application's credentials are exposed at the link level — bucket iden
 |---|---|---|
 | `aws_access_key_id` | plain | IAM user access key ID |
 | `aws_secret_access_key` | secret | IAM user secret access key |
-| `role_arn` | not exported | IAM role the S3 browser worker assumes; set while `browser_enabled` is true, empty otherwise. The application cannot assume it |
+| `role_arn` | not exported | IAM role the S3 browser's link actions run with (the image's worker assumes it); set while the installation's `link_role_trusted_principals` is not empty, empty otherwise. The application cannot assume it |
 
 ## Workflows
 
@@ -85,9 +86,11 @@ Only the application's credentials are exposed at the link level — bucket iden
 | `create` | Service created | Creates bucket, versioning, encryption, public access block |
 | `update` | Service updated | Re-applies terraform with updated attributes |
 | `delete` | Service deleted | Destroys bucket (needs `force_destroy=true` if non-empty) and tfstate bucket |
-| `link` | Application linked | Creates the IAM user + access key scoped to the bucket and access level, and the IAM role for the S3 browser when `browser_enabled` is true |
-| `link-update` | Link updated | In-place update of the user and role policies (access_level or path_prefix changes); creates the role when `browser_enabled` is turned on and removes it when turned off. The access key is preserved. |
+| `link` | Application linked | Creates the IAM user + access key scoped to the bucket and access level, and the IAM role for the S3 browser while `link_role_trusted_principals` is not empty |
+| `link-update` | Link updated | In-place update of the user and role policies (access_level or path_prefix changes); creates the role if the link has none and `link_role_trusted_principals` is not empty, and removes it when that list is empty. The access key is preserved. |
 | `unlink` | Application unlinked | Destroys the IAM user and access key, and the IAM role if it exists |
+
+The S3 browser's link actions (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`, `delete-object`) have no workflow: the image's worker runs them, and the bash entrypoint never sees them. See [The S3 browser](#the-s3-browser-link-actions) below.
 
 ## Requirements
 
@@ -164,6 +167,8 @@ The service assumes the role it finds under selector `s3` in the IAM provider cl
 
 Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors` and with `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries`, and an AWS cloud provider exposing `account.region` at the NRN or above it.
 
+The S3 browser's link actions need one more agent channel, to an agent whose AWS identity is on `link_role_trusted_principals` (see [The S3 browser](#the-s3-browser-link-actions)): source `service`, filtered by `service.specification.slug` and by `specification.slug` in the six action slugs, with `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` set on that agent's worker. The service's own channel then excludes the six slugs (`specification.slug` `$nin` them). A worker without that account leaves those actions alone, so an agent that gets one by mistake does nothing with it.
+
 ### Already registered with `service_definition`?
 
 Organizations that registered this service with `service_definition` have their own copy: specification "AWS S3 Bucket" (slug `aws-s3-bucket`) and a channel filtered to that slug. The global package uses other names (`np-aws-s3-bucket`), so both live side by side in one organization:
@@ -217,7 +222,7 @@ Deleting the service destroys the bucket. If `force_destroy=false` (default) and
 
 ### Access logs
 
-With `access_logs: true`, S3 server access logging records every request to the bucket: the requester (IAM user, or role and session name, such as `s3-browser-<execution id>` for the S3 browser), the operation, the object key, the time and the result. The logs go to a separate bucket `<bucket_name>-logs` (when that exceeds 63 characters, the name is cut and an 8-char hash of the bucket name is added; it always keeps the `np-` prefix), under the `access/` prefix. That bucket blocks public access, uses SSE-S3 (S3 does not deliver access logs to SSE-KMS buckets, so it is AES256 even when `encryption` is `aws:kms`), disables ACLs (`BucketOwnerEnforced`), only lets `logging.s3.amazonaws.com` write logs for this bucket and account, and expires logs after 90 days (`access_logs_retention_days` in the deployment module).
+With `access_logs: true`, S3 server access logging records every request to the bucket: the requester (IAM user, or role and session name, such as `s3-browser-<action id>` for the S3 browser), the operation, the object key, the time and the result. The logs go to a separate bucket `<bucket_name>-logs` (when that exceeds 63 characters, the name is cut and an 8-char hash of the bucket name is added; it always keeps the `np-` prefix), under the `access/` prefix. That bucket blocks public access, uses SSE-S3 (S3 does not deliver access logs to SSE-KMS buckets, so it is AES256 even when `encryption` is `aws:kms`), disables ACLs (`BucketOwnerEnforced`), only lets `logging.s3.amazonaws.com` write logs for this bucket and account, and expires logs after 90 days (`access_logs_retention_days` in the deployment module).
 
 Requests to the logs bucket without TLS are denied (log delivery, made by the S3 service principal, is exempt). Delivery is best effort and arrives minutes to hours after the request. Turning `access_logs` off, or deleting the service, deletes the logs bucket with its logs whatever `force_destroy` says: the logs bucket is never empty (even OpenTofu's own reads get logged), so it always has `force_destroy=true`.
 
@@ -227,15 +232,34 @@ Bucket names ending in `-logs` are reserved for logs buckets, so a new service w
 
 Links use static IAM access keys for the application. Rotate by re-creating the link or manually in the AWS console if needed. The S3 browser does not use them.
 
+### The S3 browser: link actions
+
+The S3 browser (the explorer UI plugin) does not use the nullplatform catalog. Every operation is a custom action of the link (`specs/links/connect/actions/`): the explorer creates it on the link (`POST /link/{id}/action`), service-api notifies the agent once the action is `pending` (after any approval configured on `service:action:create`), the image's worker runs it, and the explorer polls the action until it ends.
+
+| Action | Parameters | Needs on the link | Result |
+|---|---|---|---|
+| `list-objects` | `prefix?`, `token?`, `limit?`, `reply_key` | `service:link:read` | sealed |
+| `search-objects` | `prefix?`, `query`, `token?`, `limit?`, `reply_key` | `service:link:read` | sealed |
+| `head-object` | `key`, `reply_key` | `service:link:read` | sealed |
+| `presign-download` | `key`, `disposition?`, `reply_key` | `service:link:read` | sealed (a link valid 5 minutes, 1 for `inline`) |
+| `presign-upload` | `key`, `size`, `content_type?`, `reply_key` | `service:link:write` | sealed (a form valid 5 minutes) |
+| `delete-object` | `key` | `service:link:write` | in clear: `key`, `status`, `message` |
+
+The worker reads the action, the link and its service back from service-api (the notification only says which action it is), checks that the user who created the action holds the permission above at the link's NRN (service-api only asks for `service:action:create`), and opens S3 with a 900-second session of the link's role named after the action. Presigned links and forms never outlive that session.
+
+**What stays readable on the action.** Anyone with `service:action:read` on the link reads its actions, and an approval of `service:action:create` copies them. So a read's result is sealed: encrypted to a key only the browser tab that asked holds (`reply_key`, X25519 + HKDF-SHA256 + AES-256-GCM). What stays in clear is the action's parameters (keys, prefixes, search text, and the reply key, which is a public key), who created it, its status and times, a claim token, a generic message and, when it failed, an error code. `delete-object` is not sealed: it holds no data, and its approval can outlive the tab that asked.
+
+**Routing.** These actions must reach an agent whose AWS identity is on `link_role_trusted_principals`, with `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` set on its worker: an agent channel of source `service` filtered by `service.specification.slug` and by `specification.slug` in the six slugs, while the service's own channel excludes them. A worker without that account leaves the six alone, and the bash entrypoint never runs them.
+
 ### The S3 browser's role
 
-While a link's `browser_enabled` is true, the link has an IAM role `np-s3-<first 16 hex chars of the link id>` with the same bucket policy as the link's user (same bucket, `path_prefix` and `access_level`). Creating the link with it on, or updating the link to turn it on, creates the role and records it in the link's `role_arn`; updating the link to turn it off removes the role and clears `role_arn`. A link whose S3 browser is off has no role. The application's access key is the same either way, and the application cannot assume the role.
+Every link can be browsed: there is no per-link switch. The S3 browser opens a link with its IAM role `np-s3-<first 16 hex chars of the link id>`, which has the same bucket policy as the link's user (same bucket, `path_prefix` and `access_level`). The rule for when the role exists is the installation's, not the link's: creating or updating a link while `link_role_trusted_principals` is not empty creates the role (or keeps it) and records it in the link's `role_arn`; creating or updating a link while the list is empty succeeds without a role (and removes the one the link had, clearing `role_arn`). Unlink destroys the role whatever the list holds. The application's access key is the same either way, and the application cannot assume the role.
 
-The role's trust policy allows `sts:AssumeRole` only to the exact role ARNs configured on the agent, comma-separated, in `LINK_ROLE_TRUSTED_PRINCIPALS` (env) or `link_role_trusted_principals` (`values.yaml`); account roots and IAM users are rejected, and creating or updating a link with the S3 browser on fails while the list is empty (a link with it off, and unlink, do not need the list). Sessions last at most one hour.
+The role's trust policy allows `sts:AssumeRole` only to the exact role ARNs configured on the agent, comma-separated, in `LINK_ROLE_TRUSTED_PRINCIPALS` (env) or `link_role_trusted_principals` (`values.yaml`); account roots and IAM users are rejected (a bad entry fails every link create and update until it is fixed). Sessions last at most one hour.
 
-**Installation prerequisite.** The S3 browser worker must run with an AWS identity that is on that list. The worker never uses the application's key, so an installation whose list does not hold the worker's role cannot browse any bucket: every request ends in `LINK_ROLE_DENIED`. The worker also needs `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` (the account the roles live in), see [`worker/README.md`](./worker/README.md).
+**Installation prerequisite.** The S3 browser worker must run with an AWS identity that is on that list. The worker never uses the application's key, so an installation without it cannot browse any bucket: with an empty list links have no role and the S3 browser answers `LINK_ROLE_MISSING` ("not configured for this link"); with a list that does not hold the worker's role every request ends in `LINK_ROLE_DENIED`. The worker also needs `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` (the account the roles live in), see [`worker/README.md`](./worker/README.md).
 
-**Links created before this change.** A link that already had `browser_enabled` on has no role until the service applies the link again. The S3 browser refuses it with `LINK_ROLE_MISSING` (it does not fall back to the application's key). Update the link (for example turn the S3 browser off and on again) and the service creates the role.
+**Existing links.** A link created or last updated while the list was empty (or before links had a role) has no role until the service applies the link again: the S3 browser refuses it with `LINK_ROLE_MISSING` (it does not fall back to the application's key). Once the installation lists the worker's role, the link gets its role on its next update (any edit of the link). A `browser_enabled` attribute stored on a link by an earlier version of this service is ignored.
 
 The list is one for the whole service, not per link: every principal on it can assume every link's role, for every bucket and application. Role names derive from link ids and `role_arn` is visible on the link, so the ARNs are not secret. Put only the S3 browser worker's role on the list, never an application's workload role; giving each app its own trust would need a per-link list, which this service does not have.
 

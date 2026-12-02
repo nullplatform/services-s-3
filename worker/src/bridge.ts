@@ -1,5 +1,5 @@
 /**
- * The bash fallback: everything that is not link mode (service and link actions of the
+ * The bash fallback: everything that is not one of the S3 browser's actions (service and link actions of the
  * aws-s3-bucket service, and any other command) runs the service's bash entrypoint exactly as
  * worker-bridge v2.0.7 (nullplatform/worker-bridge src/index.ts) did, the image's entrypoint
  * before this worker:

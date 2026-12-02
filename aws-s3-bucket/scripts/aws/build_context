@@ -177,9 +177,4 @@ if [ "${ACTION_SOURCE:-}" = "link" ]; then
   LINK_ATTRS=$(echo "$CONTEXT" | jq -r '(.link.attributes // {}) * (.parameters // {})')
   export LINK_ACCESS_LEVEL=$(echo "$LINK_ATTRS" | jq -r '.access_level // "read-write"')
   export LINK_PATH_PREFIX=$(echo "$LINK_ATTRS"  | jq -r '.path_prefix  // ""')
-  # The explorer's role exists only while browser_enabled is true: the permissions module creates
-  # it when this is "true" and removes it otherwise. Anything but boolean true means off. The
-  # merge above lets an update's parameters win over the stored attributes.
-  LINK_BROWSER_ENABLED=$(echo "$LINK_ATTRS" | jq -r 'if .browser_enabled == true then "true" else "false" end')
-  export LINK_BROWSER_ENABLED
 fi

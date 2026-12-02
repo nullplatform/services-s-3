@@ -31,8 +31,6 @@ steps:
         type: environment
       - name: LINK_PATH_PREFIX
         type: environment
-      - name: LINK_BROWSER_ENABLED
-        type: environment
 
   - name: build permissions context
     type: script
@@ -47,6 +45,8 @@ steps:
       - name: TOFU_INIT_VARIABLES
         type: environment
       - name: TOFU_VAR_FILE
+        type: environment
+      - name: LINK_BROWSER_ROLE
         type: environment
 
   - name: tofu

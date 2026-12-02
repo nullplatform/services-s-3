@@ -1,6 +1,6 @@
 /**
- * A link whose explorer is on has an IAM role that trusts this worker's role (the service creates
- * it only while `browser_enabled` is true). The worker never takes the role from the link: it rebuilds the
+ * A link has an IAM role that trusts this worker's role (the service creates it whenever the
+ * installation lists that role in link_role_trusted_principals). The worker never takes the role from the link: it rebuilds the
  * ARN from the link id the way the aws-s3-bucket service names it (`np-s3-<first 16 chars of the
  * id without dashes, lowercased>`), in the account configured on the worker, and assumes it with
  * its own identity for one short session per request.
@@ -42,9 +42,9 @@ export function linkRoleArn(linkId: string, { accountId, partition = "aws" }: Li
   return `arn:${partition}:iam::${accountId}:role/${linkRoleName(linkId)}`;
 }
 
-/** `s3-browser-<execution id>` in the characters and length STS accepts (CloudTrail shows it). */
-export function roleSessionName(executionId: string): string {
-  return `s3-browser-${executionId}`.replace(/[^\w+=,.@-]/g, "-").slice(0, 64);
+/** `s3-browser-<action id>` in the characters and length STS accepts (CloudTrail and S3 access logs show it). */
+export function roleSessionName(actionId: string): string {
+  return `s3-browser-${actionId}`.replace(/[^\w+=,.@-]/g, "-").slice(0, 64);
 }
 
 /**

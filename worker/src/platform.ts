@@ -1,9 +1,9 @@
 /**
- * The little link mode reads from nullplatform: the catalog's record of the execution, the link,
- * its service, the service's specification, and whether the user who ran the execution holds a
- * permission on the link. Reads use the agent's API key (NP_API_KEY,
- * injected at spawn), so the worker can only ever see its own organization — that is the tenancy
- * check.
+ * The little the S3 browser reads from nullplatform, and the one thing it writes: the link action
+ * it runs (read back, then reported on), the link and its action specifications, the link's
+ * service and that service's specification, and whether the user who created the action holds a
+ * permission on the link. Calls use the agent's API key (NP_API_KEY, injected at spawn), so the
+ * worker can only ever see its own organization: that is the tenancy check.
  */
 export class PlatformError extends Error {
   constructor(message: string, readonly status = 502, readonly code = "PLATFORM") {
@@ -21,11 +21,13 @@ export interface Service {
   attributes?: Record<string, unknown>;
 }
 
-/** A service link; in link mode its attributes say whether the explorer is on and which role was created for it. */
+/** A service link; its attributes say which role was created for it. */
 export interface Link {
   id: string | number;
   status?: string;
   service_id?: string | number;
+  /** The link specification, whose action specifications the action must be one of. */
+  specification_id?: string;
   entity_nrn?: string;
   attributes?: Record<string, unknown>;
 }
@@ -36,38 +38,38 @@ export interface Specification {
   name?: string;
 }
 
+/** A link's custom action as service-api serializes it (`GET /link/{id}/action/{id}`). */
+export interface LinkAction {
+  id: string;
+  link_id?: string;
+  status?: string;
+  specification_id?: string;
+  parameters?: Record<string, unknown> | null;
+  results?: Record<string, unknown> | null;
+  /** The user service-api recorded as the action's creator. */
+  created_by?: string | null;
+}
+
+/** What the worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged into what is stored. */
+export interface LinkActionReport {
+  status?: "in_progress" | "success" | "failed";
+  results?: Record<string, unknown>;
+  messages?: Array<{ level: "info" | "error"; message: string; timestamp: number }>;
+}
+
 export interface Platform {
   getService(id: string): Promise<Service>;
   getSpecification(id: string): Promise<Specification>;
   /** Reads a link as the services API returns it by default (secret attributes masked). Never cached. */
   getLink(id: string): Promise<Link>;
-  /** The catalog's record of an action execution (`GET /catalog/actions/{slug}/executions/{id}`). Never cached. */
-  getExecution(specificationSlug: string, id: string): Promise<CatalogExecution>;
-  /** A catalog entity (`GET /catalog/instances/{slug}/{id}`). Never cached. */
-  getEntity(specificationSlug: string, id: string): Promise<CatalogEntity>;
+  /** A link action, never cached: it decides whether the request is genuine. */
+  getLinkAction(linkId: string, actionId: string): Promise<LinkAction>;
+  /** The action specifications of a link specification: cached like a specification, unless `fresh`. */
+  listLinkActionSpecifications(linkSpecificationId: string, options?: { fresh?: boolean }): Promise<Specification[]>;
+  /** Reports status, results and messages of a link action. */
+  updateLinkAction(linkId: string, actionId: string, report: LinkActionReport): Promise<void>;
   /** Whether a user holds a platform action at an NRN (`GET /authz?nrn=&action=&user_id=`). Never cached. */
   isActionGranted(userId: string, action: string, nrn: string): Promise<boolean>;
-}
-
-/** An action execution record as catalog-entities-api serializes it. */
-export interface CatalogExecution {
-  id?: string;
-  entity_id?: string;
-  entity_specification_id?: string;
-  action?: string;
-  status?: string;
-  input?: Record<string, unknown> | null;
-  actor_type?: string | null;
-  actor_id?: string | null;
-  /** The NRN the catalog authorized the execution against (the entity's); null when it has none. */
-  entity_nrn?: string | null;
-}
-
-/** A catalog entity read: the formatted data, flat (`application_id`, `nrn`, timestamps). */
-export interface CatalogEntity {
-  nrn?: string;
-  application_id?: string | number;
-  [field: string]: unknown;
 }
 
 interface Options {
@@ -127,12 +129,32 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
     return (await response.json()) as Link;
   }
 
+  /**
+   * A PATCH of a link action. The answer's body is not quoted in the error: service-api's
+   * validation errors can echo the results, and the worker's log never holds them.
+   */
+  async function patch(path: string, body: unknown): Promise<void> {
+    const response = await fetchImpl(`${base}${path}`, { method: "PATCH", headers: { authorization: `Bearer ${await token()}`, "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(body) });
+    if (response.status === 404) throw new PlatformError(`${path} not found`, 404, "NOT_FOUND");
+    if (response.status === 403) throw new PlatformError(`${path} may not be updated by this worker`, 403, "FORBIDDEN");
+    if (!response.ok) throw new PlatformError(`PATCH ${path} answered HTTP ${response.status}`);
+  }
+
+  const linkActionPath = (linkId: string, actionId: string) => `/link/${encodeURIComponent(linkId)}/action/${encodeURIComponent(actionId)}`;
+  const actionSpecificationsPath = (id: string) => `/link_specification/${encodeURIComponent(id)}/action_specification?limit=100`;
+
   return {
     getService: (id) => get<Service>(`/service/${encodeURIComponent(id)}`, cacheTtlMs),
     getSpecification: (id) => get<Specification>(`/service_specification/${encodeURIComponent(id)}`, specificationTtlMs),
     getLink,
-    getExecution: (slug, id) => fresh<CatalogExecution>(`/catalog/actions/${encodeURIComponent(slug)}/executions/${encodeURIComponent(id)}`),
-    getEntity: (slug, id) => fresh<CatalogEntity>(`/catalog/instances/${encodeURIComponent(slug)}/${encodeURIComponent(id)}`),
+    getLinkAction: (linkId, actionId) => fresh<LinkAction>(linkActionPath(linkId, actionId)),
+    listLinkActionSpecifications: async (id, { fresh: uncached = false } = {}) => {
+      const path = actionSpecificationsPath(id);
+      const page = uncached ? await fresh<{ results?: Specification[] }>(path) : await get<{ results?: Specification[] }>(path, specificationTtlMs);
+      if (uncached) cache.set(path, { value: page, expiresAt: now() + specificationTtlMs });
+      return page.results ?? [];
+    },
+    updateLinkAction: (linkId, actionId, report) => patch(linkActionPath(linkId, actionId), report),
     // authz answers `{ granted }` with a 200 either way; only an explicit true is a yes.
     isActionGranted: async (userId, action, nrn) =>
       (await fresh<{ granted?: unknown }>(`/authz?nrn=${encodeURIComponent(nrn)}&action=${encodeURIComponent(action)}&user_id=${encodeURIComponent(userId)}`)).granted === true,

@@ -1,26 +1,25 @@
 /**
- * What the link-mode route receives: the payload the agent delivered, which the SDK has already
- * unwrapped from its `{ notification }` document. Link mode is the catalog's context for the
- * `s3_browser` specification (one entity per application):
+ * The S3 browser's operations: custom actions of the aws-s3-bucket service's `connect` link
+ * (aws-s3-bucket/specs/links/connect/actions/*.json.tpl). The explorer creates one on the link
+ * (`POST /link/{id}/action`); service-api notifies the agent, which hands this worker the action's
+ * context, already unwrapped from its `{ notification }` document:
  *
- *   `{ id, action: "catalog:action:create", slug: "<operation>", input, status,
- *      specification: { id, slug: "s3_browser" }, entity: {...}, entity_nrn, user }`
+ *   `{ id, action: "service:action:create" | "service:action:update", specification: { id, slug },
+ *      link: { id, ... }, service: { ... }, parameters, ... }`
  *
- * Only `id` (the execution) and `slug` are taken from it; the handler reads everything else,
- * `link_id` included, from the catalog's record of the execution (see catalog/LINK_MODE.md).
- * Every other payload belongs to the bash service and never reaches this module.
+ * Only `id` (the action), `link.id` and `specification.slug` (which route) are taken from it; the
+ * action, its specification and its parameters are read back from service-api (browserAction.ts).
  */
-/**
- * The operations of the `s3_browser` specification. No delete: deleting is the service's
- * `delete-object` link action, which goes through the link's approval; a catalog delete would skip it.
- */
-export const LINK_ACTIONS = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"] as const;
-export type Action = (typeof LINK_ACTIONS)[number];
+export const BROWSER_ACTIONS = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload", "delete-object"] as const;
+export type Action = (typeof BROWSER_ACTIONS)[number];
 
-/** Default slug of the per-application catalog specification that selects link mode. */
-export const DEFAULT_LINK_SPECIFICATION = "s3_browser";
-/** The catalog's notification action for an action execution. */
-export const CATALOG_ACTION = "catalog:action:create";
+/**
+ * The reads, whose results are sealed to the requester's `reply_key`. delete-object's result holds
+ * no data (the key, already in its parameters, and whether it was deleted) and is kept in clear:
+ * its approval can outlive the tab that asked for it, and with it the reply key's private key.
+ */
+export const SEALED_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"]);
+
 /** How a presign-download link tells the browser to treat the file: save it, or show it as plain text. */
 export const DISPOSITIONS = ["attachment", "inline"] as const;
 export type Disposition = (typeof DISPOSITIONS)[number];
@@ -43,18 +42,14 @@ export interface Command {
   size?: number;
   /** presign-upload only: the content type S3 stores for the object. */
   content_type?: string;
-  /**
-   * From the payload: the execution id and specification slug (and, for the opt-in unverified
-   * fallback only, the application id it claims). `link_id`, `entity_nrn` and `actor_id` (the user
-   * who ran the execution) are empty until the handler fills them from the catalog's record of it.
-   */
-  link?: { execution_id: string; specification_slug: string; envelope_application_id?: string; link_id: string; entity_nrn: string; actor_id: string };
+  /** The reads only: the X25519 public key the result is sealed to (seal.ts). */
+  reply_key?: string;
 }
 
 /** The operations that take a `prefix` (a folder) instead of a `key` (an object). */
 export const FOLDER_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects"]);
 
-/** A refusal the caller can act on; `status` follows HTTP semantics for the UI's messages. */
+/** A refusal the caller can act on; `status` follows HTTP semantics for the explorer's messages. */
 export class CommandError extends Error {
   constructor(message: string, readonly status: number, readonly code = "BAD_REQUEST") {
     super(message);
@@ -62,70 +57,43 @@ export class CommandError extends Error {
   }
 }
 
+/** S3's limit on a key, in UTF-8 bytes. */
 const KEY_MAX = 1024;
 
-export interface ParseOptions {
-  /** Catalog specification slug that selects link mode (S3_BROWSER_LINK_SPECIFICATION). */
-  linkSpecification?: string;
-}
-
-/** Fields each link-mode action accepts in `input`; anything else is refused, as the schemas do. */
-export const LINK_INPUT_FIELDS: Record<string, string[]> = {
-  "list-objects": ["link_id", "prefix", "token", "limit"],
-  "search-objects": ["link_id", "prefix", "query", "token", "limit"],
-  "head-object": ["link_id", "key"],
-  "presign-download": ["link_id", "key", "disposition"],
-  "presign-upload": ["link_id", "key", "size", "content_type"],
+/** Parameters each action accepts; anything else is refused, as the schemas do (additionalProperties: false). */
+export const ACTION_FIELDS: Record<Action, string[]> = {
+  "list-objects": ["prefix", "token", "limit", "reply_key"],
+  "search-objects": ["prefix", "query", "token", "limit", "reply_key"],
+  "head-object": ["key", "reply_key"],
+  "presign-download": ["key", "disposition", "reply_key"],
+  "presign-upload": ["key", "size", "content_type", "reply_key"],
+  "delete-object": ["key"],
 };
-const LINK_ID = /^[A-Za-z0-9-]{1,64}$/;
 /** A media type without parameters, as a browser reports a file's: `text/csv`, `application/pdf`. */
 const CONTENT_TYPE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,62}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,62}$/;
-const EXECUTION_ID = /^[A-Za-z0-9-]{1,64}$/;
+/** A reply key's form: an X25519 public key, 32 bytes in base64url without padding. Whether it is a usable point is seal.ts's checkReplyKey. */
+export const REPLY_KEY = /^[A-Za-z0-9_-]{43}$/;
 
-const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
+const bytes = (value: string) => Buffer.byteLength(value, "utf8");
 
-/** Whether the worker answers `payload`: a catalog execution of the link specification. Anything else is the bash service's. */
-export function isLinkPayload(payload: Record<string, unknown>, { linkSpecification = DEFAULT_LINK_SPECIFICATION }: ParseOptions = {}): boolean {
-  return payload.action === CATALOG_ACTION && record(payload.specification)?.slug === linkSpecification;
-}
-
-/** The link-mode command a payload names: which execution, which operation, nothing else. */
-export function parseCommand(payload: Record<string, unknown>, options: ParseOptions = {}): Command {
-  if (!isLinkPayload(payload, options)) throw new CommandError("not a link-mode payload", 400);
-  // Nothing but WHICH execution this is comes from the payload: the operation's fields come
-  // from the catalog's record of it, read by the handler before anything else.
-  const executionId = payload.id;
-  if (typeof executionId !== "string" || !EXECUTION_ID.test(executionId)) throw new CommandError("notification.id (the catalog execution) is required", 400);
-  const operation = payload.slug;
-  if (typeof operation !== "string" || !(LINK_ACTIONS as readonly string[]).includes(operation)) {
-    throw new CommandError(`unknown action ${JSON.stringify(operation ?? null)}; expected one of ${LINK_ACTIONS.join(", ")}`, 400, "UNKNOWN_ACTION");
-  }
-  const entity = record(payload.entity);
-  const claimed = entity?.application_id ?? entity?.id;
-  const command: Command = { action: operation as Action, prefix: "", limit: 200, link: { execution_id: executionId, specification_slug: record(payload.specification)!.slug as string, link_id: "", entity_nrn: "", actor_id: "" } };
-  if ((typeof claimed === "string" || typeof claimed === "number") && /^\d+$/.test(String(claimed))) command.link!.envelope_application_id = String(claimed);
-  return command;
+export function isBrowserAction(slug: unknown): slug is Action {
+  return typeof slug === "string" && (BROWSER_ACTIONS as readonly string[]).includes(slug);
 }
 
 /**
- * A link-mode operation and its input, as the s3_browser schemas define them: only the
- * declared fields, `link_id` required. Used on the catalog's record of the execution.
+ * An action's parameters as the action specifications define them: only the declared fields,
+ * with the rules the schemas cannot say (a key is not a folder, fits S3's limit in bytes, …).
+ * Used on the action as service-api returns it, never on the notification.
  */
-export function parseLinkOperation(operation: unknown, rawInput: unknown): Command {
-  const input = rawInput === undefined || rawInput === null ? {} : rawInput;
-  if (typeof input !== "object" || Array.isArray(input)) throw new CommandError("input must be an object", 400);
+export function parseParameters(action: Action, raw: unknown): Command {
+  const input = raw === undefined || raw === null ? {} : raw;
+  if (typeof input !== "object" || Array.isArray(input)) throw new CommandError("parameters must be an object", 400);
   const body = input as Record<string, unknown>;
-  if (typeof operation !== "string" || !(LINK_ACTIONS as readonly string[]).includes(operation)) {
-    throw new CommandError(`unknown action ${JSON.stringify(operation ?? null)}; expected one of ${LINK_ACTIONS.join(", ")}`, 400, "UNKNOWN_ACTION");
-  }
-  const action = operation as Action;
-  const extra = Object.keys(body).filter((field) => !LINK_INPUT_FIELDS[action].includes(field));
-  if (extra.length) throw new CommandError(`unexpected input field(s): ${extra.join(", ")}`, 400);
-  const linkId = body.link_id;
-  if (typeof linkId !== "string" || !LINK_ID.test(linkId)) throw new CommandError("link_id is required (1-64 letters, digits or dashes)", 400);
+  const extra = Object.keys(body).filter((field) => !ACTION_FIELDS[action].includes(field));
+  if (extra.length) throw new CommandError(`unexpected parameter(s): ${extra.join(", ")}`, 400);
 
   const prefix = body.prefix === undefined || body.prefix === null ? "" : body.prefix;
-  if (typeof prefix !== "string" || prefix.startsWith("/") || prefix.length > KEY_MAX) throw new CommandError("prefix must be a relative key prefix", 400);
+  if (typeof prefix !== "string" || prefix.startsWith("/") || bytes(prefix) > KEY_MAX) throw new CommandError("prefix must be a relative key prefix", 400);
 
   const limit = body.limit === undefined || body.limit === null ? 200 : Number(body.limit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new CommandError("limit must be an integer between 1 and 1000", 400);
@@ -135,7 +103,7 @@ export function parseLinkOperation(operation: unknown, rawInput: unknown): Comma
   let key: string | undefined;
   if (!FOLDER_ACTIONS.has(action)) {
     key = typeof body.key === "string" ? body.key : undefined;
-    if (!key || key.startsWith("/") || key.endsWith("/") || key.length > KEY_MAX) throw new CommandError("key is required (a relative object key)", 400);
+    if (!key || key.startsWith("/") || key.endsWith("/") || bytes(key) > KEY_MAX) throw new CommandError(`key is required (a relative object key, not a folder, of at most ${KEY_MAX} bytes)`, 400);
   }
   const command: Command = { action, prefix, token, limit, key };
   if (action === "search-objects") {
@@ -143,7 +111,7 @@ export function parseLinkOperation(operation: unknown, rawInput: unknown): Comma
     if (typeof query !== "string" || !query.trim() || query.length > QUERY_MAX) throw new CommandError(`query is required (the text to look for, up to ${QUERY_MAX} characters)`, 400);
     command.query = query;
     // The token is where the last call stopped: a key under the folder searched, and nothing else.
-    if (token !== undefined && (token.length > KEY_MAX || !token.startsWith(prefix))) throw new CommandError("token must be the next_token of a search of this prefix", 400);
+    if (token !== undefined && (bytes(token) > KEY_MAX || !token.startsWith(prefix))) throw new CommandError("token must be the next_token of a search of this prefix", 400);
   }
   if (action === "presign-upload") {
     // S3 replaces `${filename}` in a POST's key with the name of the file sent: the key would not be the one signed for.
@@ -160,6 +128,9 @@ export function parseLinkOperation(operation: unknown, rawInput: unknown): Comma
     if (!(DISPOSITIONS as readonly unknown[]).includes(disposition)) throw new CommandError(`disposition must be one of ${DISPOSITIONS.join(", ")}`, 400);
     command.disposition = disposition as Disposition;
   }
-  command.link = { execution_id: "", specification_slug: "", link_id: linkId, entity_nrn: "", actor_id: "" };
+  if (SEALED_ACTIONS.has(action)) {
+    if (typeof body.reply_key !== "string" || !REPLY_KEY.test(body.reply_key)) throw new CommandError("reply_key is required (the X25519 public key the result is sealed to, 43 base64url characters)", 400);
+    command.reply_key = body.reply_key;
+  }
   return command;
 }

@@ -5,13 +5,14 @@ set -euo pipefail
 # build_permissions_context — Prepares the Terraform execution environment
 # for link actions (link/unlink). Runs AFTER build_context, which has set:
 #   $CONTEXT, $VALUES, $SERVICE_PATH, $LINK_ID, $LINK_ACCESS_LEVEL,
-#   $LINK_PATH_PREFIX, $LINK_BROWSER_ENABLED, $TFSTATE_BUCKET, $REGION
+#   $LINK_PATH_PREFIX, $TFSTATE_BUCKET, $REGION
+# and exports $LINK_BROWSER_ROLE for link_access_key.
 #
 # The permissions module creates a dedicated IAM user per link (whose access key
 # link_access_key creates), with an inline policy scoped to the target S3 bucket.
-# While the link's browser_enabled is true it also creates an IAM role with the
-# same policy, which only the configured trusted principals (the S3 browser
-# worker) can assume; when browser_enabled is off the role does not exist.
+# While the installation configures who may assume it (link_role_trusted_principals)
+# it also creates an IAM role with the same policy, which only those principals
+# (the S3 browser worker) can assume; with no principal the role does not exist.
 # ---------------------------------------------------------------------------
 
 # IMPORTANT: This script has its own yaml_value() function.
@@ -69,32 +70,31 @@ IAM_USER_NAME="np-s3-$(echo "${LINK_ID}" | tr -d '-' | cut -c1-16 | tr '[:upper:
 export IAM_USER_NAME
 
 # --- The explorer's role and its trust -------------------------------------------
-# The link's role exists only while browser_enabled is true. It is assumable only by the exact
-# role ARNs configured here (env wins over values.yaml), comma-separated; the module rejects
-# anything else.
+# Every link gets the S3 browser's role while the installation configures who may assume it: the
+# exact role ARNs here (env wins over values.yaml), comma-separated; the module rejects anything
+# else. There is no per-link switch. With an empty list a link gets no role (and loses the one it
+# had on this apply), the application keeps its key, and the S3 browser cannot open the link.
+# A link created or updated before the list was set gets its role on its next update.
+#
+# Unlink (delete) destroys everything in the link's state, the role included, whatever the list
+# holds: it sends no list, so a bad or missing one never blocks it.
 
-BROWSER_ROLE="${LINK_BROWSER_ENABLED:-false}"
-if [ "$BROWSER_ROLE" != "true" ] && [ "$BROWSER_ROLE" != "false" ]; then
-  echo "ERROR: unknown LINK_BROWSER_ENABLED '$BROWSER_ROLE' (expected true or false)." >&2
-  exit 1
-fi
-
-# Only a link with a role gets the list: a bad entry must not break links without one.
 TRUSTED_PRINCIPAL_ARNS="[]"
-if [ "$BROWSER_ROLE" = "true" ]; then
+if [ "${SERVICE_ACTION_TYPE:-}" != "delete" ]; then
   TRUSTED_PRINCIPALS="${LINK_ROLE_TRUSTED_PRINCIPALS:-$(yaml_value "link_role_trusted_principals" "" "$VALUES")}"
   TRUSTED_PRINCIPAL_ARNS=$(jq -nc --arg list "$TRUSTED_PRINCIPALS" \
     '$list | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))')
 fi
 PERMISSIONS_BOUNDARY_ARN="${LINK_PERMISSIONS_BOUNDARY_ARN:-$(yaml_value "link_permissions_boundary_arn" "" "$VALUES")}"
 
-# Unlink (delete) destroys the role whatever the list holds, so it never needs one.
-if [ "$BROWSER_ROLE" = "true" ] && [ "$TRUSTED_PRINCIPAL_ARNS" = "[]" ] && [ "${SERVICE_ACTION_TYPE:-}" != "delete" ]; then
-  echo "ERROR: link $LINK_ID has the S3 browser on (browser_enabled), but no principal may assume its role." >&2
-  echo "       Set LINK_ROLE_TRUSTED_PRINCIPALS or link_role_trusted_principals in values.yaml" >&2
-  echo "       (comma-separated IAM role ARNs; only the S3 browser worker's role)." >&2
-  exit 1
+LINK_BROWSER_ROLE=false
+if [ "$TRUSTED_PRINCIPAL_ARNS" != "[]" ]; then
+  LINK_BROWSER_ROLE=true
+elif [ "${SERVICE_ACTION_TYPE:-}" != "delete" ]; then
+  echo "No principal may assume the S3 browser's role (LINK_ROLE_TRUSTED_PRINCIPALS / link_role_trusted_principals"
+  echo "is empty): link $LINK_ID gets no role, so the S3 browser cannot open it. The application keeps its key."
 fi
+export LINK_BROWSER_ROLE
 
 # --- Prepare link-specific working directory --------------------------------
 # Override OUTPUT_DIR so each link has its own isolated workspace and tfstate.
@@ -124,7 +124,7 @@ jq -n \
   --arg     region                   "$REGION" \
   --arg     bucket_name              "$BUCKET_NAME" \
   --arg     principal_name           "$IAM_USER_NAME" \
-  --argjson browser_role             "$BROWSER_ROLE" \
+  --argjson browser_role             "$LINK_BROWSER_ROLE" \
   --argjson trusted_principal_arns   "$TRUSTED_PRINCIPAL_ARNS" \
   --arg     permissions_boundary_arn "$PERMISSIONS_BOUNDARY_ARN" \
   --arg     access_level             "${LINK_ACCESS_LEVEL:-read-write}" \

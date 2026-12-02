@@ -26,7 +26,7 @@ variable "principal_name" {
 variable "browser_role" {
   type        = bool
   default     = false
-  description = "Create the link's IAM role for the S3 browser (true while the link's browser_enabled is true). The application's IAM user exists either way"
+  description = "Create the link's IAM role for the S3 browser (true whenever trusted_principal_arns is set: the scripts send true on every link create and update while the installation's list is not empty). The application's IAM user exists either way"
 }
 
 variable "trusted_principal_arns" {

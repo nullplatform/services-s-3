@@ -3,7 +3,7 @@
  * worker's own identity: a target has no way to ask for it. A fresh, uncached client per request, so a client built with one link's credentials never serves another.
  * One folder level per listing; a search walks every level under its folder.
  */
-import { GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Disposition } from "./protocol";
@@ -77,9 +77,9 @@ export interface Upload {
   key: string;
   url: string;
   /**
-   * The form fields to send before the file, as S3 signed them. A list, not a map: the catalog
-   * rewrites the keys of an action's output to snake_case (`X-Amz-Signature` would come back
-   * `x_amz_signature`), and a name carried as a value crosses it untouched.
+   * The form fields to send before the file, as S3 signed them. A list, not a map: a field's name
+   * (`X-Amz-Signature`, `Content-Type`) is carried as a value, so no layer that rewrites keys
+   * (snake_case) can change it.
    */
   fields: UploadField[];
   expires_at: string;
@@ -113,6 +113,8 @@ export interface ObjectStore {
   exists(target: Target, key: string): Promise<boolean>;
   /** A form that uploads one file of exactly `size` bytes to exactly `key`, and nothing else. */
   presignUpload(target: Target, key: string, size: number, contentType?: string): Promise<Upload>;
+  /** Deletes one object (on a versioned bucket, adds a delete marker). S3 answers the same whether it existed or not. */
+  delete(target: Target, key: string): Promise<void>;
 }
 
 export class StoreError extends Error {
@@ -163,7 +165,7 @@ export function redact(message: string, secrets: Array<string | undefined>): str
   return out;
 }
 
-export function createS3({ defaultRegion, downloadTtlSeconds = 900, viewTtlSeconds = 60, uploadTtlSeconds = 300, searchBudgetMs = 8000, searchPageSize = 1000, clientFactory = defaultClientFactory, presign = getSignedUrl, presignPost = createPresignedPost, now = Date.now }: Options = {}): ObjectStore {
+export function createS3({ defaultRegion, downloadTtlSeconds = 300, viewTtlSeconds = 60, uploadTtlSeconds = 300, searchBudgetMs = 8000, searchPageSize = 1000, clientFactory = defaultClientFactory, presign = getSignedUrl, presignPost = createPresignedPost, now = Date.now }: Options = {}): ObjectStore {
   const client = (target: Target) => {
     const region = target.region || defaultRegion || "us-east-1";
     const { credentials } = target;
@@ -272,6 +274,10 @@ export function createS3({ defaultRegion, downloadTtlSeconds = 900, viewTtlSecon
           Expires: ttl,
         });
         return { key, url, fields: Object.entries(fields).map(([name, value]) => ({ name, value })), expires_at: new Date(now() + ttl * 1000).toISOString() };
+      }),
+    delete: (target, key) =>
+      wrap(target, async () => {
+        await client(target).send(new DeleteObjectCommand({ Bucket: target.bucket, Key: key }));
       }),
   };
 }

@@ -35,14 +35,6 @@
           "editableOn": ["create", "update"],
           "order": 2
         },
-        "browser_enabled": {
-          "type": "boolean",
-          "title": "S3 browser",
-          "default": false,
-          "editableOn": ["create", "update"],
-          "description": "Let the people who can read this link browse the bucket from the dashboard, with this link's access level and path prefix. Off by default: turn it on only when everyone who can see the link may also see the files. Turning it on creates an IAM role that only the S3 browser can assume; turning it off removes it. The application's access key is the same either way.",
-          "order": 3
-        },
         "aws_access_key_id": {
           "type": "string",
           "title": "AWS Access Key ID",
@@ -50,7 +42,7 @@
           "visibleOn": ["read"],
           "editableOn": [],
           "description": "IAM user access key ID (auto-populated after link creation)",
-          "order": 4
+          "order": 3
         },
         "aws_secret_access_key": {
           "type": "string",
@@ -59,7 +51,7 @@
           "visibleOn": ["read"],
           "editableOn": [],
           "description": "IAM user secret access key (auto-populated, delivered as secret env var)",
-          "order": 5
+          "order": 4
         },
         "iam_user_name": {
           "type": "string",
@@ -74,8 +66,8 @@
           "export": false,
           "visibleOn": ["read"],
           "editableOn": [],
-          "description": "IAM role the S3 browser assumes for this link (auto-populated while the S3 browser is on, empty otherwise). The application cannot assume it.",
-          "order": 6
+          "description": "IAM role the S3 browser assumes for this link (auto-populated while the installation trusts the S3 browser; empty otherwise, and an existing link gets it on its next update). The application cannot assume it.",
+          "order": 5
         },
         "iam_role_name": {
           "type": "string",
