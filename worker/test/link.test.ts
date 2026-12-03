@@ -226,6 +226,16 @@ describe("the link's checks, before S3 is opened", () => {
     expect((await setup({ "lnk-1": baseLink({ service_id: "svc-pending" }) }).run("list-objects")).error).toMatchObject({ status: 409, code: "NO_BUCKET" });
   });
 
+  test("NO_BUCKET_REGION: a bucket whose service has no region is refused before any role or S3 call, never browsed in the worker's own region", async () => {
+    const { run, calls, assumed } = setup({ "lnk-1": baseLink({ service_id: "svc-regionless" }) }, { allowWrites: true });
+    for (const action of ["list-objects", "presign-download", "presign-upload"] as const) {
+      const ran = await run(action, action === "list-objects" ? {} : action === "presign-upload" ? { key: "a.txt", size: 1 } : { key: "a.txt" });
+      expect(ran.error, action).toMatchObject({ status: 409, code: "NO_BUCKET_REGION" });
+    }
+    expect(calls).toHaveLength(0);
+    expect(assumed).toHaveLength(0);
+  });
+
   test("the bucket never comes from the notification: a forged service, bucket or region is not read", async () => {
     const { run, calls } = setup();
     const forged = { service: { id: "svc-other", attributes: { bucket_name: "victim-bucket", bucket_region: "us-east-1" } }, link: { id: "lnk-1", attributes: { path_prefix: "", access_level: "read-write" } } };

@@ -24,7 +24,7 @@ export interface S3Object {
 
 export interface Listing {
   bucket: string;
-  region: string | null;
+  region: string;
   prefix: string;
   folders: Folder[];
   objects: S3Object[];
@@ -39,7 +39,7 @@ export interface Listing {
  */
 export interface SearchResult {
   bucket: string;
-  region: string | null;
+  region: string;
   prefix: string;
   query: string;
   folders: Folder[];
@@ -97,7 +97,8 @@ export interface StaticCredentials {
 
 export interface Target {
   bucket: string;
-  region?: string;
+  /** The bucket's region, from its service: the only one a client is built for. */
+  region: string;
   /** What S3 is opened with: always the link's, never the worker's identity. */
   credentials: StaticCredentials;
 }
@@ -125,7 +126,6 @@ export class StoreError extends Error {
 }
 
 interface Options {
-  defaultRegion?: string;
   downloadTtlSeconds?: number;
   /** Lifetime of an `inline` (view) link: short, since it is meant to be opened at once. */
   viewTtlSeconds?: number;
@@ -153,6 +153,14 @@ export function s3ErrorStatus(error: unknown): number {
   return 502;
 }
 
+/**
+ * S3's own endpoint for a bucket, `<bucket>.s3.<region>.amazonaws.com`, whatever the worker's environment or
+ * shared config says (`AWS_USE_DUALSTACK_ENDPOINT`, `AWS_USE_FIPS_ENDPOINT`, `AWS_ENDPOINT_URL[_S3]`): every form
+ * and link is signed for the one address the dashboard and the explorer accept for the bucket. A bucket whose name
+ * has dots still gets a path-style address from the SDK, which they refuse.
+ */
+const PINNED_ENDPOINT = { useDualstackEndpoint: false, useFipsEndpoint: false, forcePathStyle: false, useAccelerateEndpoint: false, ignoreConfiguredEndpointUrls: true } as const;
+
 /** A client with exactly the credentials it is given (a link's role session). */
 export function defaultClientFactory(config: S3ClientConfig & { credentials: NonNullable<S3ClientConfig["credentials"]> }): S3Client {
   return new S3Client(config);
@@ -165,16 +173,18 @@ export function redact(message: string, secrets: Array<string | undefined>): str
   return out;
 }
 
-export function createS3({ defaultRegion, downloadTtlSeconds = 300, viewTtlSeconds = 60, uploadTtlSeconds = 300, searchBudgetMs = 8000, searchPageSize = 1000, clientFactory = defaultClientFactory, presign = getSignedUrl, presignPost = createPresignedPost, now = Date.now }: Options = {}): ObjectStore {
+export function createS3({ downloadTtlSeconds = 300, viewTtlSeconds = 60, uploadTtlSeconds = 300, searchBudgetMs = 8000, searchPageSize = 1000, clientFactory = defaultClientFactory, presign = getSignedUrl, presignPost = createPresignedPost, now = Date.now }: Options = {}): ObjectStore {
   const client = (target: Target) => {
-    const region = target.region || defaultRegion || "us-east-1";
-    const { credentials } = target;
+    const { region, credentials } = target;
     // A target without credentials would fall back to the SDK's default chain, the worker's own
     // identity: refused, whatever the types say.
     if (!credentials?.accessKeyId || !credentials.secretAccessKey) throw new StoreError("no link credentials for this request", 500, "NO_CREDENTIALS");
+    // Nor is there a default region (AWS_REGION, us-east-1): signed for a region the bucket is not in, a form or
+    // link would name an address nobody can check against the bucket's service.
+    if (!region) throw new StoreError("no bucket region for this request", 500, "NO_REGION");
     // A fresh client per request, never cached: a client built with one link's session can never
     // serve another request.
-    return clientFactory({ region, credentials: { accessKeyId: credentials.accessKeyId, secretAccessKey: credentials.secretAccessKey, ...(credentials.sessionToken ? { sessionToken: credentials.sessionToken } : {}) } });
+    return clientFactory({ region, ...PINNED_ENDPOINT, credentials: { accessKeyId: credentials.accessKeyId, secretAccessKey: credentials.secretAccessKey, ...(credentials.sessionToken ? { sessionToken: credentials.sessionToken } : {}) } });
   };
   const wrap = async <T>(target: Target, work: () => Promise<T>): Promise<T> => {
     const secrets = [target.credentials?.accessKeyId, target.credentials?.secretAccessKey, target.credentials?.sessionToken];
@@ -195,7 +205,7 @@ export function createS3({ defaultRegion, downloadTtlSeconds = 300, viewTtlSecon
         const objects: S3Object[] = (response.Contents ?? [])
           .filter((entry) => entry.Key && entry.Key !== prefix)
           .map((entry) => ({ key: entry.Key!, name: nameOf(entry.Key!, prefix), size: entry.Size ?? 0, last_modified: entry.LastModified?.toISOString() ?? null, storage_class: entry.StorageClass, etag: entry.ETag }));
-        return { bucket: target.bucket, region: target.region ?? defaultRegion ?? null, prefix, folders, objects, next_token: response.NextContinuationToken ?? null, truncated: Boolean(response.IsTruncated) };
+        return { bucket: target.bucket, region: target.region, prefix, folders, objects, next_token: response.NextContinuationToken ?? null, truncated: Boolean(response.IsTruncated) };
       }),
     search: (target, prefix, query, after, limit = 200) =>
       wrap(target, async () => {
@@ -205,7 +215,7 @@ export function createS3({ defaultRegion, downloadTtlSeconds = 300, viewTtlSecon
         const started = now();
         const folders: Folder[] = [];
         const objects: S3Object[] = [];
-        const result = (next: string | null): SearchResult => ({ bucket: target.bucket, region: target.region ?? defaultRegion ?? null, prefix, query, folders, objects, scanned, next_token: next, truncated: next !== null });
+        const result = (next: string | null): SearchResult => ({ bucket: target.bucket, region: target.region, prefix, query, folders, objects, scanned, next_token: next, truncated: next !== null });
         let scanned = 0;
         let last = after;
         // S3 lists keys in order, so a folder's keys come together: a folder is new when the key before was not in it.

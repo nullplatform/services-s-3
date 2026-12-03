@@ -53,12 +53,56 @@ describe("S3 store", () => {
     expect(built).toHaveLength(0);
   });
 
+  test("a target without a region is refused before any client: the bucket's region never comes from the worker's environment", async () => {
+    const { factory, built } = fakeClients(() => ({ Contents: [] }));
+    const s3 = createS3({ clientFactory: factory });
+    for (const region of [undefined, ""]) {
+      const error = await s3.list({ bucket: "b", region, credentials: KEYS } as unknown as Target, "").catch((e) => e);
+      expect(error).toMatchObject({ status: 500, code: "NO_REGION" });
+      const upload = await s3.presignUpload({ bucket: "b", region, credentials: KEYS } as unknown as Target, "a", 1).catch((e) => e);
+      expect(upload).toMatchObject({ status: 500, code: "NO_REGION" });
+    }
+    expect(built).toHaveLength(0);
+  });
+
+  test("every client pins S3's own endpoint: no dual-stack, FIPS, path-style, accelerate or endpoint URL from the environment", async () => {
+    const { factory, built } = fakeClients(() => ({ Contents: [] }));
+    await createS3({ clientFactory: factory }).list({ bucket: "b", region: "sa-east-1", credentials: KEYS }, "");
+    expect(built[0]!.config).toMatchObject({ region: "sa-east-1", useDualstackEndpoint: false, useFipsEndpoint: false, forcePathStyle: false, useAccelerateEndpoint: false, ignoreConfiguredEndpointUrls: true });
+  });
+
+  test("the real signer keeps the bucket's own address whatever the environment says", async () => {
+    // Each of these moves the SDK's host without a line of code: dual-stack, FIPS, or any endpoint at all.
+    const moves: Array<Record<string, string>> = [
+      { AWS_USE_DUALSTACK_ENDPOINT: "true" },
+      { AWS_USE_FIPS_ENDPOINT: "true" },
+      { AWS_ENDPOINT_URL: "https://elsewhere.example" },
+      { AWS_ENDPOINT_URL_S3: "https://elsewhere.example" },
+    ];
+    const target = { bucket: "link-bucket", region: "sa-east-1", credentials: KEYS };
+    for (const moved of moves) {
+      const before = Object.fromEntries(Object.keys(moved).map((name) => [name, process.env[name]]));
+      Object.assign(process.env, moved);
+      try {
+        const s3 = createS3({ now: () => Date.now() });
+        expect((await s3.presignUpload(target, "docs/a.csv", 1)).url, JSON.stringify(moved)).toBe("https://link-bucket.s3.sa-east-1.amazonaws.com/");
+        const download = new URL((await s3.presign(target, "docs/a b.csv")).url);
+        expect(`${download.origin}${download.pathname}`, JSON.stringify(moved)).toBe("https://link-bucket.s3.sa-east-1.amazonaws.com/docs/a%20b.csv");
+      } finally {
+        for (const [name, value] of Object.entries(before)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+    }
+  });
+
   test("a role session's token reaches the client and is redacted from S3 errors", async () => {
     const { factory, built } = fakeClients(() => {
       throw Object.assign(new Error(`denied for token ${SESSION.sessionToken}`), { name: "AccessDenied" });
     });
     const s3 = createS3({ clientFactory: factory });
-    const error = await s3.list({ bucket: "b", credentials: SESSION }, "").catch((e) => e);
+    const error = await s3.list({ bucket: "b", region: "us-east-1", credentials: SESSION }, "").catch((e) => e);
     expect(built[0]!.config.credentials).toEqual(SESSION);
     expect(error.message).not.toContain(SESSION.sessionToken);
     expect(error.message).toContain("[redacted]");
@@ -76,7 +120,7 @@ describe("S3 store", () => {
       return {};
     });
     const s3 = createS3({ clientFactory: factory });
-    const error = await s3.list({ bucket: "b", credentials: { accessKeyId: KEY_ID, secretAccessKey: SECRET } }, "").catch((e) => e);
+    const error = await s3.list({ bucket: "b", region: "us-east-1", credentials: { accessKeyId: KEY_ID, secretAccessKey: SECRET } }, "").catch((e) => e);
     expect(error.status).toBe(403);
     expect(error.message).not.toContain(KEY_ID);
     expect(error.message).not.toContain(SECRET);
@@ -89,7 +133,7 @@ describe("S3 store, uploads", () => {
     const answers = [{ Contents: [{ Key: "docs/a.txt" }] }, { Contents: [{ Key: "docs/a.txt.bak" }] }, {}];
     const { factory, sent } = fakeClients(() => answers.shift());
     const s3 = createS3({ clientFactory: factory });
-    const target = { bucket: "b", credentials: KEYS };
+    const target = { bucket: "b", region: "us-east-1", credentials: KEYS };
     expect([await s3.exists(target, "docs/a.txt"), await s3.exists(target, "docs/a.txt"), await s3.exists(target, "docs/a.txt")]).toEqual([true, false, false]);
     expect(sent[0]).toBeInstanceOf(ListObjectsV2Command);
     expect((sent[0] as ListObjectsV2Command).input).toEqual({ Bucket: "b", Prefix: "docs/a.txt", MaxKeys: 1 });
@@ -99,9 +143,9 @@ describe("S3 store, uploads", () => {
     const asked: unknown[] = [];
     const presignPost = (async (_client: unknown, options: unknown) => (asked.push(options), { url: "https://b.s3.amazonaws.com/", fields: { key: "docs/a.csv", Policy: "p" } })) as never;
     const s3 = createS3({ clientFactory: fakeClients().factory, presignPost, now: () => Date.parse("2026-01-01T00:00:00.000Z") });
-    expect(await s3.presignUpload({ bucket: "b", credentials: KEYS }, "docs/a.csv", 2048, "text/csv")).toEqual({ key: "docs/a.csv", url: "https://b.s3.amazonaws.com/", fields: [{ name: "key", value: "docs/a.csv" }, { name: "Policy", value: "p" }], expires_at: "2026-01-01T00:05:00.000Z" });
+    expect(await s3.presignUpload({ bucket: "b", region: "us-east-1", credentials: KEYS }, "docs/a.csv", 2048, "text/csv")).toEqual({ key: "docs/a.csv", url: "https://b.s3.amazonaws.com/", fields: [{ name: "key", value: "docs/a.csv" }, { name: "Policy", value: "p" }], expires_at: "2026-01-01T00:05:00.000Z" });
     expect(asked[0]).toEqual({ Bucket: "b", Key: "docs/a.csv", Conditions: [["content-length-range", 2048, 2048]], Fields: { "Content-Type": "text/csv" }, Expires: 300 });
-    await s3.presignUpload({ bucket: "b", credentials: KEYS }, "docs/b", 0);
+    await s3.presignUpload({ bucket: "b", region: "us-east-1", credentials: KEYS }, "docs/b", 0);
     expect(asked[1]).toEqual({ Bucket: "b", Key: "docs/b", Conditions: [["content-length-range", 0, 0]], Expires: 300 });
   });
 
@@ -110,10 +154,10 @@ describe("S3 store, uploads", () => {
     const presignPost = (async (_client: unknown, options: { Expires?: number }) => ((requested = options.Expires ?? 0), { url: "https://b.s3.amazonaws.com/", fields: {} })) as never;
     const now = Date.parse("2026-01-01T00:00:00.000Z");
     const s3 = createS3({ clientFactory: fakeClients().factory, presignPost, uploadTtlSeconds: 600, now: () => now });
-    const upload = await s3.presignUpload({ bucket: "b", credentials: { ...SESSION, expiration: new Date(now + 120_000) } }, "a", 1);
+    const upload = await s3.presignUpload({ bucket: "b", region: "us-east-1", credentials: { ...SESSION, expiration: new Date(now + 120_000) } }, "a", 1);
     expect(requested).toBe(120);
     expect(upload.expires_at).toBe("2026-01-01T00:02:00.000Z");
-    await s3.presignUpload({ bucket: "b", credentials: KEYS }, "a", 1);
+    await s3.presignUpload({ bucket: "b", region: "us-east-1", credentials: KEYS }, "a", 1);
     expect(requested).toBe(600);
   });
 
@@ -132,7 +176,7 @@ describe("S3 store, uploads", () => {
 });
 
 describe("S3 store, search", () => {
-  const TARGET = { bucket: "b", credentials: KEYS };
+  const TARGET = { bucket: "b", region: "us-east-1", credentials: KEYS };
   const entries = (keys: string[]) => keys.map((Key) => ({ Key, Size: 1, LastModified: new Date("2026-01-01T00:00:00.000Z") }));
   /** S3 answering a listing of `keys`: those after `StartAfter`, `MaxKeys` at a time. */
   const bucketOf = (keys: string[]) => (command: unknown) => {
@@ -150,7 +194,7 @@ describe("S3 store, search", () => {
     ]);
     expect(found.objects.map((object) => object.key)).toEqual(["docs/Reports/annual-REPORT.pdf", "docs/z/report.txt"]);
     expect(found.objects[0]).toEqual({ key: "docs/Reports/annual-REPORT.pdf", name: "annual-REPORT.pdf", size: 1, last_modified: "2026-01-01T00:00:00.000Z", storage_class: undefined, etag: undefined });
-    expect(found).toMatchObject({ bucket: "b", region: null, prefix: "docs/", query: "report", scanned: 7, next_token: null, truncated: false });
+    expect(found).toMatchObject({ bucket: "b", region: "us-east-1", prefix: "docs/", query: "report", scanned: 7, next_token: null, truncated: false });
     // One listing of every level: no delimiter, a thousand keys at a time.
     expect((sent[0] as { input: unknown }).input).toEqual({ Bucket: "b", Prefix: "docs/", MaxKeys: 1000 });
   });
@@ -207,7 +251,7 @@ describe("S3 store, downloads and deletes", () => {
     const asked: Array<{ input: Record<string, unknown>; expiresIn?: number }> = [];
     const presign = (async (_client: unknown, command: { input: Record<string, unknown> }, options?: { expiresIn?: number }) => (asked.push({ input: command.input, expiresIn: options?.expiresIn }), "https://example.invalid/signed")) as never;
     const at = Date.parse("2026-01-01T00:00:00.000Z");
-    const target = { bucket: "b", credentials: KEYS };
+    const target = { bucket: "b", region: "us-east-1", credentials: KEYS };
     const s3 = createS3({ clientFactory: fakeClients().factory, presign, now: () => at });
 
     expect(await s3.presign(target, "docs/a.html", "inline")).toEqual({ key: "docs/a.html", url: "https://example.invalid/signed", expires_at: "2026-01-01T00:01:00.000Z" });
@@ -246,7 +290,7 @@ describe("S3 store, downloads and deletes", () => {
         throw Object.assign(new Error(`User: arn:aws:sts::1:assumed-role/np-s3-x/s3-browser-act is not authorized (token ${SESSION.sessionToken})`), { name: "AccessDenied" });
       }).factory,
     });
-    const error = (await failing.delete({ bucket: "b", credentials: SESSION }, "a").catch((caught: unknown) => caught)) as StoreError;
+    const error = (await failing.delete({ bucket: "b", region: "us-east-1", credentials: SESSION }, "a").catch((caught: unknown) => caught)) as StoreError;
     expect(error).toMatchObject({ status: 403, code: "AccessDenied" });
     expect(error.message).not.toContain(SESSION.sessionToken);
   });

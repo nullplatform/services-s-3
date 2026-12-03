@@ -170,7 +170,7 @@ export interface ResolvedBucket {
   service: Service;
   specification: Specification;
   bucket: string;
-  region: string | undefined;
+  region: string;
 }
 
 /** The bucket a service points at, after checking it is an S3 bucket at all. */
@@ -182,6 +182,8 @@ export async function resolveBucket(platform: Platform, serviceId: string, speci
   const attributes = service.attributes ?? {};
   const bucket = attributes.bucket_name;
   if (typeof bucket !== "string" || !bucket) throw new PlatformError(`service ${serviceId} has no bucket yet (status ${service.status ?? "unknown"})`, 409, "NO_BUCKET");
-  const region = typeof attributes.bucket_region === "string" && attributes.bucket_region ? attributes.bucket_region : undefined;
+  // The bucket's address is `<bucket>.s3.<region>.amazonaws.com`: without its region, never the worker's own.
+  const region = attributes.bucket_region;
+  if (typeof region !== "string" || !region) throw new PlatformError(`service ${serviceId} has no bucket_region: its bucket's address is unknown`, 409, "NO_BUCKET_REGION");
   return { service, specification, bucket, region };
 }

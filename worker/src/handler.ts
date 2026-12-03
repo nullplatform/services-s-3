@@ -87,7 +87,7 @@ export function checkWrites(command: Command, config: HandlerConfig): void {
  * The bucket from the link's service only; reads and writes stay under the link's `path_prefix`;
  * writes need a write access level.
  */
-async function scopeOf(platform: Platform, link: Link, linkId: string, command: Command, config: HandlerConfig): Promise<{ bucket: string; region: string | undefined }> {
+async function scopeOf(platform: Platform, link: Link, linkId: string, command: Command, config: HandlerConfig): Promise<{ bucket: string; region: string }> {
   const attributes = link.attributes ?? {};
   if (link.service_id === undefined || link.service_id === null || link.service_id === "") throw new CommandError(`link ${linkId} has no service`, 409, "LINK_NOT_READY");
   const resolved = await resolveBucket(platform, String(link.service_id), config.specifications);

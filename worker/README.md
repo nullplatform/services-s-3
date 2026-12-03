@@ -117,7 +117,8 @@ one, so its parameters, service, bucket and user are never used.
    never a fallback). The ARN is rebuilt from the link id, `arn:<partition>:iam::<account>:role/np-s3-<first 16 chars of
    the id without dashes, lowercased>` (`LINK_ROLE_NOT_CONFIGURED` with an invalid account or partition); a recorded
    `role_arn` that differs is `LINK_ROLE_MISMATCH`, never assumed.
-8. **The bucket** comes only from the link's service (`NOT_A_BUCKET`, `NO_BUCKET`); every prefix and key stays under the
+8. **The bucket** and its region come only from the link's service (`NOT_A_BUCKET`, `NO_BUCKET`, `NO_BUCKET_REGION`:
+   never the worker's `AWS_REGION` or us-east-1); every prefix and key stays under the
    link's `path_prefix` (`OUTSIDE_PREFIX`); uploads and deletes need `access_level` `write` or `read-write`
    (`WRITE_NOT_ALLOWED`). A stored `browser_enabled` is ignored: there is no per-link switch.
 9. **STS AssumeRole** with the worker's own identity, after every check above: session `s3-browser-<action id>` (what
@@ -141,7 +142,7 @@ result. The worker's log names action ids, slugs and codes, and a message only f
 | `LINK_ACCESS_DENIED` | 403 | the creator lacks the link's permission, or the action names no creator |
 | `LINK_NOT_READY` | 409 | the link is not active (left alone) or has no service (failed) |
 | `LINK_ROLE_MISSING` / `LINK_ROLE_NOT_CONFIGURED` / `LINK_ROLE_MISMATCH` / `LINK_ROLE_DENIED` | 409 / 409 / 403 / 403 | see step 7 and 9 |
-| `NOT_A_BUCKET` / `NO_BUCKET` | 400 / 409 | the link's service is not an S3 bucket / has no bucket yet |
+| `NOT_A_BUCKET` / `NO_BUCKET` / `NO_BUCKET_REGION` | 400 / 409 / 409 | the link's service is not an S3 bucket / has no bucket yet / has no `bucket_region` |
 | `OUTSIDE_PREFIX`, `WRITE_NOT_ALLOWED` | 403 | outside `path_prefix`; a write on a `read` link |
 | `WRITES_DISABLED`, `UPLOAD_TOO_LARGE`, `OBJECT_EXISTS` | 405, 413, 409 | writes off; a file over the limit; an upload to a key that holds an object (an upload never replaces a file) |
 | `RESULT_TOO_LARGE` | 413 | a sealed plaintext over 512 KiB |
@@ -213,7 +214,7 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 | `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the S3 browser reads and reports on the link action, and reads the link (without secrets), its action specifications and its service with them (and bash gets them, as before) |
 | `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` | 12-digit AWS account the links' IAM roles live in. **Unset: this worker is not the S3 browser's and leaves the six actions alone.** The worker's own AWS identity must be a role listed in the aws-s3-bucket service's `link_role_trusted_principals` (or `LINK_ROLE_TRUSTED_PRINCIPALS` on the agent) and be allowed `sts:AssumeRole` on `arn:<partition>:iam::<account>:role/np-s3-*` |
 | `S3_BROWSER_LINK_ROLE_PARTITION` | partition of those role ARNs, default `aws` (e.g. `aws-cn`, `aws-us-gov`) |
-| `AWS_REGION` | default region when the link's service has none |
+| `AWS_REGION` | not a bucket's region: that comes only from its service. `AWS_USE_DUALSTACK_ENDPOINT`, `AWS_USE_FIPS_ENDPOINT` and `AWS_ENDPOINT_URL[_S3]` are ignored for S3 too: every form and link is signed for `<bucket>.s3.<region>.amazonaws.com`, the one address the dashboard and the explorer accept |
 | `S3_BROWSER_ALLOW_IMDS` | `1` lets STS's source credential chain query EC2 instance metadata (off by default: a container without a route to it hangs); never changes bash's environment |
 | `S3_BROWSER_SPECIFICATIONS` | service specifications a link's service may be, comma list, trailing `*` = prefix; default `aws-s3-bucket*` |
 | `S3_BROWSER_ALLOW_WRITES` | `1` enables `presign-upload` and `delete-object` |

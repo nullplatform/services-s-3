@@ -39,6 +39,8 @@ export const CLIENT = createReplyKey(Buffer.alloc(32, 0x11));
 
 const BUCKET_SERVICE = { id: "svc-bucket", status: "active", specification_id: "spec-s3", attributes: { bucket_name: "link-bucket", bucket_region: "sa-east-1" } };
 const PENDING_SERVICE = { id: "svc-pending", status: "creating", specification_id: "spec-s3", attributes: {} };
+/** A bucket whose service never reported its region (imported, or edited by hand). */
+const REGIONLESS_SERVICE = { id: "svc-regionless", status: "active", specification_id: "spec-s3", attributes: { bucket_name: "legacy-bucket" } };
 const DB_SERVICE = { id: "svc-db", status: "active", specification_id: "spec-rds", attributes: { bucket_name: "not-a-bucket" } };
 
 type LinkOverrides = Partial<Link> & { attributes?: Record<string, unknown> };
@@ -104,7 +106,7 @@ export function fakePlatform(links: Record<string, Link>, { grants = () => true,
     async getService(id) {
       seen.push(`service ${id}`);
       fail("service", `/service/${id}`);
-      const found = [BUCKET_SERVICE, PENDING_SERVICE, DB_SERVICE].find((service) => service.id === id);
+      const found = [BUCKET_SERVICE, PENDING_SERVICE, REGIONLESS_SERVICE, DB_SERVICE].find((service) => service.id === id);
       if (!found) throw new PlatformError(`/service/${id} not found`, 404, "NOT_FOUND");
       return found;
     },
