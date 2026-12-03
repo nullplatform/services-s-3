@@ -13,7 +13,7 @@ import { type ObjectStore, type StaticCredentials, StoreError, type Target, reda
 export interface HandlerConfig {
   /** Accepted specification slugs of a link's service; a trailing `*` matches a prefix. */
   specifications: string[];
-  /** `presign-upload` and `delete-object` only when true. */
+  /** `presign-upload`, `delete-object` and `delete-folder` only when true. */
   allowWrites: boolean;
   /** The largest file `presign-upload` signs a form for, in bytes (DEFAULT_UPLOAD_MAX_BYTES when unset). */
   uploadMaxBytes?: number;
@@ -31,9 +31,11 @@ export function normalisePathPrefix(value: unknown): string {
 
 const WRITE_LEVELS = new Set(["write", "read-write"]);
 /** The operations that change the bucket: off unless the worker allows writes, and only on a link that can write. */
-export const WRITE_ACTIONS: ReadonlySet<Action> = new Set<Action>(["presign-upload", "delete-object"]);
+export const WRITE_ACTIONS: ReadonlySet<Action> = new Set<Action>(["presign-upload", "delete-object", "delete-folder"]);
 /** 100 MiB: one form, one request; larger files need a multipart upload, which this worker does not sign. */
 export const DEFAULT_UPLOAD_MAX_BYTES = 104_857_600;
+/** The most objects one delete-folder deletes: what one DeleteObjects request takes. A larger folder is refused whole. */
+export const FOLDER_DELETE_MAX_OBJECTS = 1000;
 
 /**
  * The services permission the user who created the action needs on the link, per operation: the
@@ -47,6 +49,7 @@ export const LINK_PERMISSION: Record<Action, string> = {
   "presign-download": "service:link:read",
   "presign-upload": "service:link:write",
   "delete-object": "service:link:write",
+  "delete-folder": "service:link:write",
 };
 
 /** The statuses of a link that may be browsed: `updating` too, since an update of the link does not close its bucket. */
@@ -84,8 +87,8 @@ export function checkWrites(command: Command, config: HandlerConfig): void {
 }
 
 /**
- * The bucket from the link's service only; reads and writes stay under the link's `path_prefix`;
- * writes need a write access level.
+ * The bucket from the link's service only; reads and writes stay under the link's `path_prefix`,
+ * and a folder delete strictly inside it; writes need a write access level.
  */
 async function scopeOf(platform: Platform, link: Link, linkId: string, command: Command, config: HandlerConfig): Promise<{ bucket: string; region: string }> {
   const attributes = link.attributes ?? {};
@@ -99,6 +102,8 @@ async function scopeOf(platform: Platform, link: Link, linkId: string, command: 
     if (folder && !command.prefix) command.prefix = pathPrefix;
     else if (!scoped.startsWith(pathPrefix)) throw new CommandError(`${folder ? "prefix" : "key"} is outside the link's path prefix ${pathPrefix}`, 403, "OUTSIDE_PREFIX");
   }
+  // Without a path prefix the root is the bucket's, which no folder prefix (never empty) can be.
+  if (command.action === "delete-folder" && command.prefix === pathPrefix) throw new CommandError(`prefix is the link's root ${pathPrefix}: the S3 browser never deletes a link's whole folder`, 403, "ROOT_NOT_ALLOWED");
   if (WRITE_ACTIONS.has(command.action) && !WRITE_LEVELS.has(String(attributes.access_level ?? ""))) throw new CommandError(`link ${linkId} does not allow writes (access level ${String(attributes.access_level ?? "unknown")})`, 403, "WRITE_NOT_ALLOWED");
   return { bucket: resolved.bucket, region: resolved.region };
 }
@@ -180,6 +185,31 @@ async function presignUpload(store: ObjectStore, command: Command, target: Targe
   return store.presignUpload(target, command.key!, command.size!, command.content_type);
 }
 
+/** What a folder delete adds once S3 deleted something: on a versioned bucket nothing is gone for good. */
+const RECOVERABLE = "If the bucket is versioned, S3 kept their earlier versions behind delete markers: they can be restored from the bucket's versions.";
+
+const objects = (count: number) => `${count} object${count === 1 ? "" : "s"}`;
+
+/**
+ * Every object under the folder, at any depth (its subfolders and its own marker), in one
+ * DeleteObjects request; a folder with more than FOLDER_DELETE_MAX_OBJECTS is refused whole, before
+ * anything is deleted. The result counts and never names a key. An object written under the folder
+ * after it was listed stays.
+ */
+async function deleteFolder(store: ObjectStore, command: Command, target: Target): Promise<Record<string, unknown>> {
+  const { prefix } = command;
+  const { keys, more } = await store.listKeys(target, prefix, FOLDER_DELETE_MAX_OBJECTS);
+  if (more) throw new CommandError(`the folder holds more than ${FOLDER_DELETE_MAX_OBJECTS} objects; delete its subfolders first`, 409, "TOO_MANY_OBJECTS");
+  if (!keys.length) return { prefix, status: "deleted", deleted: 0, failed: 0, message: "The folder was already empty: nothing was deleted." };
+  const codes = await store.deleteKeys(target, keys);
+  const failed = codes.length;
+  const deleted = keys.length - failed;
+  if (!failed) return { prefix, status: "deleted", deleted, failed, message: `Deleted ${objects(deleted)}. ${RECOVERABLE}` };
+  // S3's codes only (AccessDenied, InternalError, …): its messages, like the keys, stay out.
+  const message = `${failed} of ${objects(keys.length)} could not be deleted (${[...new Set(codes)].sort().join(", ")}); ${deleted} ${deleted === 1 ? "was" : "were"} deleted.${deleted ? ` ${RECOVERABLE}` : ""}`;
+  return { prefix, status: "failed", deleted, failed, message, error: { code: "NOT_ALL_DELETED" } };
+}
+
 /** Runs one operation on the link's bucket, with the link's session. */
 export async function runOnTarget(store: ObjectStore, command: Command, target: Target): Promise<unknown> {
   switch (command.action) {
@@ -197,5 +227,7 @@ export async function runOnTarget(store: ObjectStore, command: Command, target: 
       // S3 answers a delete the same whether the key existed or not; on the versioned bucket it adds a delete marker.
       await store.delete(target, command.key!);
       return { key: command.key!, status: "deleted", message: DELETED_MESSAGE };
+    case "delete-folder":
+      return deleteFolder(store, command, target);
   }
 }

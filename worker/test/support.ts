@@ -31,6 +31,7 @@ export const SPEC_ID: Record<string, string> = {
   "presign-download": "as-download",
   "presign-upload": "as-upload",
   "delete-object": "as-delete",
+  "delete-folder": "as-delete-folder",
   "rotate-key": "as-rotate",
 };
 
@@ -147,7 +148,8 @@ export function fakePlatform(links: Record<string, Link>, { grants = () => true,
   return { platform, seen, asked, updates, actions };
 }
 
-export function recordingStore(existing: string[] = []) {
+/** `existing`: the keys the bucket holds. `undeletable`: the keys S3 answers a delete of with an error code. */
+export function recordingStore(existing: string[] = [], undeletable: Record<string, string> = {}) {
   const calls: Array<{ op: string; target: Target; arg?: unknown }> = [];
   const store: ObjectStore = {
     async exists(target, key) {
@@ -177,6 +179,15 @@ export function recordingStore(existing: string[] = []) {
     async delete(target, key) {
       calls.push({ op: "delete", target, arg: key });
     },
+    async listKeys(target, prefix, max) {
+      calls.push({ op: "listKeys", target, arg: [prefix, max] });
+      const keys = existing.filter((key) => key.startsWith(prefix));
+      return { keys: keys.slice(0, max), more: keys.length > max };
+    },
+    async deleteKeys(target, keys) {
+      calls.push({ op: "deleteKeys", target, arg: keys });
+      return keys.flatMap((key) => (undeletable[key] ? [undeletable[key]] : []));
+    },
   };
   return { store, calls };
 }
@@ -188,15 +199,16 @@ export interface Ran {
   action: LinkAction;
   /** The sealed result opened with the explorer's key, when there is one. */
   opened?: SealedPayload;
-  /** The operation's answer: opened from a read's seal, or delete-object's clear results. */
+  /** The operation's answer: opened from a read's seal, or a delete's clear results. */
   data?: Record<string, unknown>;
-  /** The error: opened from the seal when there is one, else the code in clear (and delete-object's message). */
+  /** The error: opened from the seal when there is one, else the code in clear (and a delete's message). */
   error?: { status?: number; code: string; message?: string };
 }
 
 export interface SetupOptions extends FakeOptions {
   allowWrites?: boolean;
   existing?: string[];
+  undeletable?: Record<string, string>;
   uploadMaxBytes?: number;
   linkRole?: HandlerConfig["linkRole"];
   sts?: (request: AssumeRoleRequest) => Promise<StaticCredentials>;
@@ -250,9 +262,9 @@ export function readAction(id: string, action: LinkAction, outcome: BrowserOutco
   return ran;
 }
 
-export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { allowWrites = false, existing, uploadMaxBytes, linkRole = { accountId: ROLE_ACCOUNT }, sts = async () => SESSION, store: given, sealMaxBytes, ...fakeOptions }: SetupOptions = {}) {
+export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { allowWrites = false, existing, undeletable, uploadMaxBytes, linkRole = { accountId: ROLE_ACCOUNT }, sts = async () => SESSION, store: given, sealMaxBytes, ...fakeOptions }: SetupOptions = {}) {
   const fake = fakePlatform(links, fakeOptions);
-  const recording = recordingStore(existing);
+  const recording = recordingStore(existing, undeletable);
   const store = given ?? recording.store;
   const assumed: AssumeRoleRequest[] = [];
   const warnings: string[] = [];

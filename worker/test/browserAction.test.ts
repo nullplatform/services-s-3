@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { DeleteObjectsCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
 import { isBrowserActionPayload } from "../src/browserAction";
 import { BROWSER_ACTIONS } from "../src/protocol";
 import { createWorker } from "../src/plugin";
 import { createS3, type ObjectStore, type Target } from "../src/s3";
-import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, notificationOf, roleLink, setup } from "./support";
+import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, notificationOf, recordingStore, roleLink, setup } from "./support";
 
 // The link-action lifecycle of the S3 browser (browserAction.ts): which deliveries it leaves alone,
 // how it claims, what it reports and what stays in clear on the action.
@@ -18,10 +19,11 @@ const PARAMETERS: Record<string, Record<string, unknown>> = {
   "presign-download": { key: "docs/a.txt" },
   "presign-upload": { key: "docs/new.txt", size: 3 },
   "delete-object": { key: "docs/a.txt" },
+  "delete-folder": { prefix: "docs/" },
 };
 
 describe("which deliveries the worker runs", () => {
-  test("without a link role account the worker leaves every one of the six alone, and makes no call at all", async () => {
+  test("without a link role account the worker leaves every one of the seven alone, and makes no call at all", async () => {
     for (const linkRole of [{}, { accountId: "" }, { accountId: "   " }, { partition: "aws" }]) {
       const env = setup(undefined, { allowWrites: true, linkRole });
       for (const slug of BROWSER_ACTIONS) {
@@ -46,7 +48,7 @@ describe("which deliveries the worker runs", () => {
     }
   });
 
-  test("the action must be the link's, and of one of the link specification's six S3 browser actions", async () => {
+  test("the action must be the link's, and of one of the link specification's seven S3 browser actions", async () => {
     const cases: Array<[string, Parameters<ReturnType<typeof setup>["run"]>[2]]> = [
       ["an action of another link (service-api reads an action by its id alone)", { action: { link_id: "lnk-2" } }],
       ["an action with no link", { action: { link_id: undefined } }],
@@ -400,6 +402,137 @@ describe("delete-object (ported from tests/delete_object_test.sh)", () => {
   });
 });
 
+describe("delete-folder", () => {
+  // A folder with its own marker and a subfolder, beside a sibling that only starts with the same text.
+  const BUCKET = ["uploads/docs/", "uploads/docs/a.txt", "uploads/docs/2026/b.csv", "uploads/docs-old/c.txt", "uploads/other.txt"];
+  const FOLDER = ["uploads/docs/", "uploads/docs/a.txt", "uploads/docs/2026/b.csv"];
+  const writer = (link = baseLink({ attributes: { access_level: "read-write", path_prefix: "uploads" } }), options: Parameters<typeof setup>[1] = {}) => setup({ "lnk-1": link }, { allowWrites: true, existing: BUCKET, ...options });
+
+  test("end to end: a settled claim, the write permission, the link's role, every key under the folder in one delete, the counts in clear", async () => {
+    const env = writer();
+    const ran = await env.run("delete-folder", { prefix: "uploads/docs/" });
+    expect(ran.outcome).toEqual({ action_id: ran.id, status: "success", message: "the folder was deleted" });
+    expect(ran.action.status).toBe("success");
+    expect(ran.action.results).toEqual({ claim: expect.any(String), prefix: "uploads/docs/", status: "deleted", deleted: 3, failed: 0, message: expect.stringContaining("versioned") });
+    expect(ran.action.results!.sealed).toBeUndefined();
+    expect(env.asked).toEqual([`u-1 service:link:write ${APP_NRN}`]);
+    // The folder's marker and its subfolders' keys, never the sibling; listed up to the cap, deleted in one request.
+    expect(env.calls.map((call) => [call.op, call.arg, call.target.bucket, call.target.region])).toEqual([
+      ["listKeys", ["uploads/docs/", 1000], "link-bucket", "sa-east-1"],
+      ["deleteKeys", FOLDER, "link-bucket", "sa-east-1"],
+    ]);
+    for (const call of env.calls) expect(call.target.credentials).toMatchObject(SESSION);
+    // Read pending right before the claim, then read back once it settled; then once more before the report.
+    expect(env.seen.filter((entry) => entry.startsWith("action ") || entry.startsWith("update "))).toEqual([`action ${ran.id}`, `action ${ran.id}`, `update ${ran.id} in_progress`, `action ${ran.id}`, `action ${ran.id}`, `update ${ran.id} success`]);
+    // Counts only: no key of the folder is on the action.
+    for (const key of ["a.txt", "b.csv", "2026"]) expect(JSON.stringify(ran.action)).not.toContain(key);
+  });
+
+  test("more than 1,000 objects: TOO_MANY_OBJECTS, and nothing is deleted; exactly 1,000 are deleted in one request", async () => {
+    const keys = (count: number) => Array.from({ length: count }, (_, index) => `big/${String(index).padStart(4, "0")}.txt`);
+    const over = writer(baseLink(), { existing: keys(1001) });
+    const ran = await over.run("delete-folder", { prefix: "big/" });
+    expect(ran.outcome).toMatchObject({ status: "failed", code: "TOO_MANY_OBJECTS" });
+    expect(ran.action.results).toEqual({ claim: expect.any(String), prefix: "big/", status: "failed", message: "the folder holds more than 1000 objects; delete its subfolders first", error: { code: "TOO_MANY_OBJECTS" } });
+    expect(over.calls.map((call) => call.op)).toEqual(["listKeys"]);
+
+    const full = writer(baseLink(), { existing: keys(1000) });
+    const done = await full.run("delete-folder", { prefix: "big/" });
+    expect(done.action.results).toMatchObject({ status: "deleted", deleted: 1000, failed: 0 });
+    expect(full.calls.map((call) => (call.op === "deleteKeys" ? [call.op, (call.arg as string[]).length] : [call.op, call.arg]))).toEqual([["listKeys", ["big/", 1000]], ["deleteKeys", 1000]]);
+  });
+
+  test("the link's root is refused (ROOT_NOT_ALLOWED) and a folder outside it is OUTSIDE_PREFIX, before the role or S3", async () => {
+    for (const [prefix, code, text] of [
+      ["uploads/", "ROOT_NOT_ALLOWED", "prefix is the link's root uploads/: the S3 browser never deletes a link's whole folder"],
+      ["uploads2/", "OUTSIDE_PREFIX", "prefix is outside the link's path prefix uploads/"],
+      ["other/", "OUTSIDE_PREFIX", "prefix is outside the link's path prefix uploads/"],
+    ] as const) {
+      const env = writer();
+      const ran = await env.run("delete-folder", { prefix });
+      expect(ran.outcome).toMatchObject({ status: "failed", code });
+      expect(ran.action.results).toEqual({ claim: expect.any(String), prefix, status: "failed", message: text, error: { code } });
+      expect(env.assumed).toEqual([]);
+      expect(env.calls).toEqual([]);
+    }
+    // Without a path prefix the link's root is the bucket's: every folder is under it.
+    const whole = writer(baseLink(), { existing: ["docs/a.txt"] });
+    expect((await whole.run("delete-folder", { prefix: "docs/" })).action.results).toMatchObject({ status: "deleted", deleted: 1 });
+  });
+
+  test("the parameters: one relative folder prefix ending in /, at most 1024 bytes; anything else is BAD_REQUEST before the claim", async () => {
+    for (const parameters of [{}, { prefix: "" }, { prefix: "docs" }, { prefix: "/docs/" }, { prefix: "/" }, { prefix: `${"d".repeat(1024)}/` }, { prefix: "docs/", key: "docs/a.txt" }, { prefix: "docs/", reply_key: CLIENT.replyKey }]) {
+      const env = writer(baseLink());
+      const ran = await env.run("delete-folder", parameters);
+      expect([parameters, ran.outcome.code]).toEqual([parameters, "BAD_REQUEST"]);
+      expect(ran.action.results).toEqual({ error: { code: "BAD_REQUEST" } });
+      expect(env.calls).toEqual([]);
+    }
+    const env = writer(baseLink());
+    expect((await env.run("delete-folder", { prefix: `${"d".repeat(1023)}/` })).outcome.status).toBe("success");
+  });
+
+  test("a reader, a read-only link or writes off delete nothing", async () => {
+    const reader = writer(baseLink(), { grants: (_user, action) => action === "service:link:read" });
+    expect((await reader.run("delete-folder", { prefix: "uploads/docs/" })).outcome).toMatchObject({ status: "failed", code: "LINK_ACCESS_DENIED" });
+    const read = writer(baseLink({ attributes: { access_level: "read" } }));
+    expect((await read.run("delete-folder", { prefix: "uploads/docs/" })).outcome).toMatchObject({ status: "failed", code: "WRITE_NOT_ALLOWED" });
+    const off = setup({ "lnk-1": baseLink() }, { existing: BUCKET });
+    expect((await off.run("delete-folder", { prefix: "uploads/docs/" })).outcome).toMatchObject({ status: "failed", code: "WRITES_DISABLED" });
+    for (const env of [reader, read, off]) expect(env.calls).toEqual([]);
+  });
+
+  test("keys S3 could not delete: the action fails with NOT_ALL_DELETED, the counts and S3's codes, and no key", async () => {
+    const env = writer(undefined, { undeletable: { "uploads/docs/a.txt": "AccessDenied", "uploads/docs/2026/b.csv": "InternalError" } });
+    const ran = await env.run("delete-folder", { prefix: "uploads/docs/" });
+    expect(ran.outcome).toMatchObject({ status: "failed", code: "NOT_ALL_DELETED" });
+    expect(ran.action.status).toBe("failed");
+    expect(ran.action.results).toEqual({ claim: expect.any(String), prefix: "uploads/docs/", status: "failed", deleted: 1, failed: 2, message: expect.stringMatching(/^2 of 3 objects could not be deleted \(AccessDenied, InternalError\); 1 was deleted\./), error: { code: "NOT_ALL_DELETED" } });
+    for (const key of ["a.txt", "b.csv"]) expect(JSON.stringify(ran.action)).not.toContain(key);
+  });
+
+  test("an empty folder: nothing to delete, a success without a delete request", async () => {
+    const env = writer();
+    const ran = await env.run("delete-folder", { prefix: "uploads/empty/" });
+    expect(ran.action).toMatchObject({ status: "success", results: { prefix: "uploads/empty/", status: "deleted", deleted: 0, failed: 0 } });
+    expect(env.calls.map((call) => call.op)).toEqual(["listKeys"]);
+  });
+
+  test("a claim that does not hold after it settled: nothing is listed or deleted", async () => {
+    const env = writer(undefined, {
+      onUpdate: (action, report) => {
+        if (report.status === "in_progress") action.results = { ...action.results, claim: "another-run" };
+      },
+    });
+    const ran = await env.run("delete-folder", { prefix: "uploads/docs/" });
+    expect(ran.outcome).toMatchObject({ status: "ignored", code: "CLAIM_LOST" });
+    expect(env.calls).toEqual([]);
+  });
+
+  test("a run whose action was cancelled or taken while it deleted does not report", async () => {
+    const recording = recordingStore(BUCKET);
+    // S3 deletes; meanwhile the action is cancelled.
+    const store: ObjectStore = { ...recording.store, deleteKeys: async (target, keys) => (env.actions.forEach((action) => void (action.status = "cancelled")), recording.store.deleteKeys(target, keys)) };
+    const env = writer(undefined, { store });
+    const ran = await env.run("delete-folder", { prefix: "uploads/docs/" });
+    expect(ran.outcome).toMatchObject({ status: "ignored", code: "CLAIM_LOST" });
+    expect(env.updates.map((update) => update.report.status)).toEqual(["in_progress"]);
+  });
+
+  test("an S3 error, listing or deleting, keeps only its code: neither the role nor the session reach the action", async () => {
+    const denied = () => Promise.reject(Object.assign(new Error(`User: arn:aws:sts::123456789012:assumed-role/np-s3-x/s3-browser-act denied (token ${SESSION.sessionToken})`), { name: "AccessDenied" }));
+    for (const failing of [ListObjectsV2Command, DeleteObjectsCommand]) {
+      const clientFactory = (() => ({ send: async (command: unknown) => (command instanceof failing ? denied() : { Contents: [{ Key: "uploads/docs/a.txt" }] }) })) as never;
+      const env = writer(undefined, { store: createS3({ clientFactory }) });
+      const ran = await env.run("delete-folder", { prefix: "uploads/docs/" });
+      expect(ran.outcome).toMatchObject({ status: "failed", code: "AccessDenied" });
+      expect(ran.action.results).toEqual({ claim: expect.any(String), prefix: "uploads/docs/", status: "failed", message: "the delete failed (AccessDenied)", error: { code: "AccessDenied" } });
+      const everything = `${JSON.stringify(ran.action)} ${JSON.stringify(env.updates)} ${env.logs.join("\n")}`;
+      for (const leak of ["assumed-role", "123456789012", SESSION.sessionToken]) expect(everything).not.toContain(leak);
+    }
+  });
+});
+
 describe("no key or session leaves the worker", () => {
   const output: string[] = [];
   const originals = { log: console.log, error: console.error, warn: console.warn, info: console.info, out: process.stdout.write, err: process.stderr.write };
@@ -428,7 +561,7 @@ describe("no key or session leaves the worker", () => {
     const leaky = (op: string) => async (target: Target) => {
       throw Object.assign(new Error(`${op} failed: ${quoted(target)}`), { name: "SignatureDoesNotMatch" });
     };
-    const throwing: ObjectStore = { list: leaky("list"), search: leaky("search"), head: leaky("head"), presign: leaky("presign"), exists: leaky("exists"), presignUpload: leaky("presignUpload"), delete: leaky("delete") };
+    const throwing: ObjectStore = { list: leaky("list"), search: leaky("search"), head: leaky("head"), presign: leaky("presign"), exists: leaky("exists"), presignUpload: leaky("presignUpload"), delete: leaky("delete"), listKeys: leaky("listKeys"), deleteKeys: leaky("deleteKeys") };
     const unexpected: ObjectStore = { ...throwing, list: async (target) => Promise.reject(new TypeError(`boom ${quoted(target)}`)) };
     const links = {
       "lnk-1": baseLink(),
@@ -456,6 +589,7 @@ describe("no key or session leaves the worker", () => {
             ["presign-download", { key: "a.txt", disposition: "inline" }],
             ["presign-upload", { key: "a.txt", size: 1 }],
             ["delete-object", { key: "a.txt" }],
+            ["delete-folder", { prefix: "x/" }],
           ] as const) {
             const ran = await env.run(slug, input, { linkId });
             statuses.add(`${ran.outcome.status}${ran.error && (ran.error.status ?? 0) >= 500 ? "-5xx" : ""}`);
@@ -483,8 +617,8 @@ describe("no key or session leaves the worker", () => {
   });
 });
 
-describe("routing: bash never sees the six", () => {
-  test("the six slugs are the browser route's, configured or not; bash never runs for them", async () => {
+describe("routing: bash never sees the seven", () => {
+  test("the seven slugs are the browser route's, configured or not; bash never runs for them", async () => {
     for (const linkRole of [{ accountId: "123456789012" }, {}]) {
       const env = setup(undefined, { linkRole, allowWrites: true });
       const spawned: string[][] = [];

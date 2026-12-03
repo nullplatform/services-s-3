@@ -1,9 +1,9 @@
 /**
  * S3 with the credentials a target carries: a session of the link's IAM role. Never with the
  * worker's own identity: a target has no way to ask for it. A fresh, uncached client per request, so a client built with one link's credentials never serves another.
- * One folder level per listing; a search walks every level under its folder.
+ * One folder level per listing; a search, and a folder delete, walk every level under their folder.
  */
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, DeleteObjectsCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Disposition } from "./protocol";
@@ -116,6 +116,13 @@ export interface ObjectStore {
   presignUpload(target: Target, key: string, size: number, contentType?: string): Promise<Upload>;
   /** Deletes one object (on a versioned bucket, adds a delete marker). S3 answers the same whether it existed or not. */
   delete(target: Target, key: string): Promise<void>;
+  /** Every key under `prefix`, at any depth, up to `max`; `more` when there are others past it. Never lists more than `max` + 1. */
+  listKeys(target: Target, prefix: string, max: number): Promise<{ keys: string[]; more: boolean }>;
+  /**
+   * Deletes these keys (at most 1000, S3's limit) in one DeleteObjects request, as delete() does each one, and
+   * answers S3's code for every key it could not delete: empty when all were.
+   */
+  deleteKeys(target: Target, keys: string[]): Promise<string[]>;
 }
 
 export class StoreError extends Error {
@@ -288,6 +295,26 @@ export function createS3({ downloadTtlSeconds = 300, viewTtlSeconds = 60, upload
     delete: (target, key) =>
       wrap(target, async () => {
         await client(target).send(new DeleteObjectCommand({ Bucket: target.bucket, Key: key }));
+      }),
+    listKeys: (target, prefix, max) =>
+      wrap(target, async () => {
+        const s3 = client(target);
+        const keys: string[] = [];
+        let token: string | undefined;
+        for (;;) {
+          // Asks only for what is left to pass `max` by one: enough to know there are more, never a whole large folder.
+          const response = await s3.send(new ListObjectsV2Command({ Bucket: target.bucket, Prefix: prefix, MaxKeys: Math.min(1000, max + 1 - keys.length), ContinuationToken: token }));
+          for (const entry of response.Contents ?? []) if (entry.Key) keys.push(entry.Key);
+          if (keys.length > max) return { keys: keys.slice(0, max), more: true };
+          if (!response.IsTruncated) return { keys, more: false };
+          token = response.NextContinuationToken;
+        }
+      }),
+    deleteKeys: (target, keys) =>
+      wrap(target, async () => {
+        // Quiet: S3 answers only the keys it could not delete.
+        const response = await client(target).send(new DeleteObjectsCommand({ Bucket: target.bucket, Delete: { Objects: keys.map((key) => ({ Key: key })), Quiet: true } }));
+        return (response.Errors ?? []).map((error) => error.Code ?? "S3");
       }),
   };
 }

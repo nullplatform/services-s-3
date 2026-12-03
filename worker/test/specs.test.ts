@@ -20,6 +20,7 @@ const PARAMETERS: Record<string, Record<string, unknown>> = {
   "presign-download": { key: "docs/a.txt", disposition: "inline" },
   "presign-upload": { key: "docs/new.txt", size: 3, content_type: "text/plain" },
   "delete-object": { key: "docs/a.txt" },
+  "delete-folder": { prefix: "docs/" },
 };
 
 describe("the published action specifications", () => {
@@ -64,6 +65,35 @@ describe("the published action specifications", () => {
         // Each PATCH on its own as well: what service-api is sent.
         for (const update of env.updates) expect([name, slug, validate(update.report.results ?? {})]).toEqual([name, slug, true]);
       }
+    }
+  });
+
+  test("delete-folder's schema takes one relative folder prefix ending in /; the root and the cap are the worker's to refuse", () => {
+    const validate = ajv.compile(specOf("delete-folder").parameters.schema);
+    expect(validate({ prefix: "docs/" })).toBe(true);
+    expect(validate({ prefix: "docs/2026/" })).toBe(true);
+    for (const parameters of [{}, { prefix: "" }, { prefix: "docs" }, { prefix: "/docs/" }, { prefix: "/" }, { prefix: `${"d".repeat(1024)}/` }, { prefix: "docs/", reply_key: CLIENT.replyKey }]) {
+      expect([parameters, validate(parameters)]).toEqual([parameters, false]);
+    }
+  });
+
+  test("delete-folder's reports, every kind, are valid against its results schema and hold counts, never keys", async () => {
+    const bucket = ["docs/", "docs/a.txt", "docs/2026/b.csv"];
+    const scenarios: Array<[string, Parameters<typeof setup>[1], Record<string, unknown>]> = [
+      ["deleted", { allowWrites: true, existing: bucket }, { prefix: "docs/" }],
+      ["empty", { allowWrites: true }, { prefix: "docs/" }],
+      ["NOT_ALL_DELETED", { allowWrites: true, existing: bucket, undeletable: { "docs/a.txt": "AccessDenied" } }, { prefix: "docs/" }],
+      ["TOO_MANY_OBJECTS", { allowWrites: true, existing: Array.from({ length: 1001 }, (_, index) => `docs/${index}.txt`) }, { prefix: "docs/" }],
+      ["ROOT_NOT_ALLOWED", { allowWrites: true, existing: bucket }, { prefix: "docs/" }],
+    ];
+    const validate = ajv.compile(specOf("delete-folder").results.schema);
+    for (const [name, options, parameters] of scenarios) {
+      const env = setup(name === "ROOT_NOT_ALLOWED" ? { "lnk-1": baseLink({ attributes: { path_prefix: "docs" } }) } : undefined, options);
+      const ran = await env.run("delete-folder", parameters);
+      expect([name, validate(ran.action.results)]).toEqual([name, true]);
+      for (const update of env.updates) expect([name, validate(update.report.results ?? {})]).toEqual([name, true]);
+      if (name !== "deleted" && name !== "empty") expect([name, (ran.action.results!.error as { code: string }).code]).toEqual([name, name]);
+      expect(JSON.stringify(ran.action.results)).not.toContain("a.txt");
     }
   });
 });

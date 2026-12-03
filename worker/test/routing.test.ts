@@ -5,11 +5,11 @@ import type { BrowserOutcome } from "../src/browserAction";
 import { createWorker } from "../src/plugin";
 
 // Which route answers what, through the SDK's own transport (`handle`, what exec runs): the S3
-// browser's six link actions are the worker's; everything else is bash's, with NP_ACTION_CONTEXT
+// browser's seven link actions are the worker's; everything else is bash's, with NP_ACTION_CONTEXT
 // the document as delivered.
 
 const ENV = { NP_SCOPE_ENTRYPOINT: "/app/pkg/aws-s3-bucket/entrypoint/entrypoint", NP_SERVICE_PATH: "/app/pkg/aws-s3-bucket", NP_API_KEY: "agent-key", HOME: "/home/app" };
-const SIX = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload", "delete-object"];
+const SEVEN = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload", "delete-object", "delete-folder"];
 
 function setup({ browser = async (payload: Record<string, unknown>): Promise<BrowserOutcome> => ({ action_id: String(payload.id), status: "success", message: "done" }), exitCode = 0 } = {}) {
   const spawned: Array<{ argv: string[]; env: Record<string, string | undefined> }> = [];
@@ -40,15 +40,15 @@ const linkAction = (slug: string, extra: Record<string, unknown> = {}) => ({
 });
 
 describe("routing: the S3 browser's link actions", () => {
-  test("the six are the worker's: the agent gets the outcome summary on stdout; bash never runs", async () => {
+  test("the seven are the worker's: the agent gets the outcome summary on stdout; bash never runs", async () => {
     const { answer, spawned, handled } = setup();
-    for (const slug of SIX) {
+    for (const slug of SEVEN) {
       const { success, output } = await answer(linkAction(slug));
       expect(success).toBe(true);
       expect(output).toEqual({ success: true, data: { stdout: JSON.stringify({ action_id: "act-1", status: "success", message: "done" }) } });
     }
     // The route gets the notification, unwrapped by the SDK.
-    expect(handled.map((payload) => (payload.specification as { slug: string }).slug)).toEqual(SIX);
+    expect(handled.map((payload) => (payload.specification as { slug: string }).slug)).toEqual(SEVEN);
     expect(spawned).toEqual([]);
   });
 

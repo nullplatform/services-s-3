@@ -1,11 +1,11 @@
 /**
  * The image's worker: one plugin, two routes, tried in order.
  *
- *   1. browser-action: the S3 browser's six custom actions of the aws-s3-bucket `connect` link
+ *   1. browser-action: the S3 browser's seven custom actions of the aws-s3-bucket `connect` link
  *      (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`,
- *      `delete-object`), matched by `specification.slug` alone. Run here (browserAction.ts) through
- *      the link's own IAM role, after every service-api and link check; reads are sealed to the
- *      requester. A worker without a link role account leaves them alone: they never reach bash.
+ *      `delete-object`, `delete-folder`), matched by `specification.slug` alone. Run here
+ *      (browserAction.ts) through the link's own IAM role, after every service-api and link check;
+ *      reads are sealed to the requester. A worker without a link role account leaves them alone: they never reach bash.
  *   2. execute: everything else (the aws-s3-bucket service's own service and link actions, and any
  *      command this worker does not know) runs the bash entrypoint, as worker-bridge did.
  *

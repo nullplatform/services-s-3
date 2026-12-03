@@ -65,6 +65,18 @@ describe("parameters (protocol.ts)", () => {
     expect(() => parseParameters("delete-object", { key: "a.txt", reply_key: CLIENT.replyKey })).toThrow(/unexpected parameter/);
   });
 
+  test("delete-folder takes one folder: a relative prefix ending in /, of at most 1024 bytes, and no reply key", () => {
+    expect(parseParameters("delete-folder", { prefix: "docs/2026/" })).toMatchObject({ action: "delete-folder", prefix: "docs/2026/" });
+    expect(parseParameters("delete-folder", { prefix: "docs/" }).key).toBeUndefined();
+    expect(parseParameters("delete-folder", { prefix: `${"é".repeat(511)}/` }).prefix).toHaveLength(512);
+    // Never the link's root by omission: an absent prefix is not "the whole link".
+    for (const prefix of [undefined, null, "", "docs", "/docs/", "/", 7, `${"é".repeat(512)}/`]) {
+      expect(() => parseParameters("delete-folder", { prefix })).toThrow(/prefix/);
+    }
+    expect(() => parseParameters("delete-folder", { prefix: "docs/", key: "docs/a.txt" })).toThrow(/unexpected parameter/);
+    expect(() => parseParameters("delete-folder", { prefix: "docs/", reply_key: CLIENT.replyKey })).toThrow(/unexpected parameter/);
+  });
+
   test("keys: required, relative, not a folder, at most 1024 bytes of UTF-8 (S3's limit)", () => {
     const head = (key: unknown) => read("head-object", { key });
     expect(head("a/b.txt").key).toBe("a/b.txt");

@@ -10,15 +10,19 @@
  * Only `id` (the action), `link.id` and `specification.slug` (which route) are taken from it; the
  * action, its specification and its parameters are read back from service-api (browserAction.ts).
  */
-export const BROWSER_ACTIONS = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload", "delete-object"] as const;
+export const BROWSER_ACTIONS = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload", "delete-object", "delete-folder"] as const;
 export type Action = (typeof BROWSER_ACTIONS)[number];
 
 /**
- * The reads, whose results are sealed to the requester's `reply_key`. delete-object's result holds
- * no data (the key, already in its parameters, and whether it was deleted) and is kept in clear:
- * its approval can outlive the tab that asked for it, and with it the reply key's private key.
+ * The reads, whose results are sealed to the requester's `reply_key`. A delete's result holds no
+ * data (the key or folder, already in its parameters, whether it was deleted and, for a folder, how
+ * many objects) and is kept in clear: its approval can outlive the tab that asked for it, and with
+ * it the reply key's private key.
  */
 export const SEALED_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"]);
+
+/** The deletes: results in clear, and a claim that settles before it runs (a duplicate delete is not harmless). */
+export const DELETE_ACTIONS: ReadonlySet<Action> = new Set<Action>(["delete-object", "delete-folder"]);
 
 /** How a presign-download link tells the browser to treat the file: save it, or show it as plain text. */
 export const DISPOSITIONS = ["attachment", "inline"] as const;
@@ -47,7 +51,7 @@ export interface Command {
 }
 
 /** The operations that take a `prefix` (a folder) instead of a `key` (an object). */
-export const FOLDER_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects"]);
+export const FOLDER_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "delete-folder"]);
 
 /** A refusal the caller can act on; `status` follows HTTP semantics for the explorer's messages. */
 export class CommandError extends Error {
@@ -68,6 +72,7 @@ export const ACTION_FIELDS: Record<Action, string[]> = {
   "presign-download": ["key", "disposition", "reply_key"],
   "presign-upload": ["key", "size", "content_type", "reply_key"],
   "delete-object": ["key"],
+  "delete-folder": ["prefix"],
 };
 /** A media type without parameters, as a browser reports a file's: `text/csv`, `application/pdf`. */
 const CONTENT_TYPE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,62}\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,62}$/;
@@ -105,6 +110,8 @@ export function parseParameters(action: Action, raw: unknown): Command {
     key = typeof body.key === "string" ? body.key : undefined;
     if (!key || key.startsWith("/") || key.endsWith("/") || bytes(key) > KEY_MAX) throw new CommandError(`key is required (a relative object key, not a folder, of at most ${KEY_MAX} bytes)`, 400);
   }
+  // A folder to delete is always named: never the link's root by omission, as an absent list prefix is.
+  if (action === "delete-folder" && (!prefix || !prefix.endsWith("/"))) throw new CommandError(`prefix is required (a relative folder prefix ending in /, of at most ${KEY_MAX} bytes)`, 400);
   const command: Command = { action, prefix, token, limit, key };
   if (action === "search-objects") {
     const query = body.query;

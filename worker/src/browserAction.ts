@@ -1,10 +1,10 @@
 /**
  * The S3 browser, as custom actions of the aws-s3-bucket service's `connect` link
  * (aws-s3-bucket/specs/links/connect/actions/*.json.tpl): `list-objects`, `search-objects`,
- * `head-object`, `presign-download`, `presign-upload` and `delete-object`. The explorer creates one
- * on the link (`POST /link/{id}/action`, with a fresh `reply_key` for the reads); service-api
- * notifies the agent once it is `pending` (after any approval configured on `service:action:create`),
- * and the notification reaches this worker as the action's context:
+ * `head-object`, `presign-download`, `presign-upload`, `delete-object` and `delete-folder`. The
+ * explorer creates one on the link (`POST /link/{id}/action`, with a fresh `reply_key` for the
+ * reads); service-api notifies the agent once it is `pending` (after any approval configured on
+ * `service:action:create`), and the notification reaches this worker as the action's context:
  *
  *   `{ id, action: "service:action:create" | "service:action:update", specification: { id, slug: "list-objects" },
  *      link: { id, specification: {...} }, service: {...}, parameters, ... }`
@@ -18,12 +18,12 @@
  *   b. an action id is taken in this process before the first await.
  *   c. verify, from service-api only: the action is `pending` (`pending_create` = an approval holds
  *      it) and of this link; its specification is the link specification's own action of one of the
- *      six slugs; the link is active (or updating); the parameters follow the action's rules
+ *      seven slugs; the link is active (or updating); the parameters follow the action's rules
  *      (protocol.ts) and the reads carry a usable `reply_key`; the action names its creator.
  *      Anything else is left alone (`ignored`), except refusals any run would make the same way
  *      (BAD_REQUEST, LINK_ACCESS_DENIED for no creator), which fail the action with their code only.
- *   d. claim: PATCH `in_progress` with a random claim token. delete-object also lets the claim
- *      settle and reads it back, as run-statement does (a duplicate delete is not harmless); a
+ *   d. claim: PATCH `in_progress` with a random claim token. The deletes also let the claim
+ *      settle and read it back, as run-statement does (a duplicate delete is not harmless); a
  *      duplicate read is, so the reads skip that.
  *   e. `/authz`: the creator holds LINK_PERMISSION[slug] at the link's NRN (service-api lets anyone
  *      with `service:action:create` on the link create the action).
@@ -36,19 +36,20 @@
  * What stays in clear on the action, readable by anyone with `service:action:read` on the link: its
  * parameters (keys, prefixes, search text, the reply key, which is a public key), its creator,
  * status and timestamps, the claim token, a generic message and, when it failed, `results.error.code`.
- * Listings, metadata, presigned URLs and upload forms are only in `results.sealed`. delete-object's
- * result is not sealed: it holds the key (already a parameter) and whether it was deleted, and its
- * approval can outlive the tab that asked for it. Nothing of the parameters or the results is logged.
+ * Listings, metadata, presigned URLs and upload forms are only in `results.sealed`. A delete's
+ * result is not sealed: it holds the key or folder (already a parameter), whether it was deleted and,
+ * for a folder, how many objects (never their keys), and its approval can outlive the tab that asked
+ * for it. Nothing of the parameters or the results is logged.
  */
 import { randomUUID } from "node:crypto";
 import { type HandlerConfig, checkOpen, checkPermission, checkWrites, describe, resolveRole, runOnTarget, scrub } from "./handler";
 import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
-import { type Action, type Command, CommandError, SEALED_ACTIONS, isBrowserAction, parseParameters } from "./protocol";
+import { type Action, type Command, CommandError, DELETE_ACTIONS, SEALED_ACTIONS, isBrowserAction, parseParameters } from "./protocol";
 import { type AssumeRole, createAssumeRole } from "./role";
 import { type ObjectStore, StoreError } from "./s3";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
 
-/** How long a delete-object claim is left to settle before it is read back; see claimAndSettle(). */
+/** How long a delete's claim is left to settle before it is read back; see claimAndSettle(). */
 export const CLAIM_SETTLE_MS = 1_000;
 
 const ID = /^[A-Za-z0-9-]{1,64}$/;
@@ -56,7 +57,7 @@ const record = (x: unknown): Record<string, unknown> | undefined => (x && typeof
 
 /**
  * Whether a payload is one of the S3 browser's actions: by its specification's slug alone, so that
- * none of the six ever reaches the bash entrypoint, whatever else the payload carries or lacks.
+ * none of the seven ever reaches the bash entrypoint, whatever else the payload carries or lacks.
  */
 export function isBrowserActionPayload(payload: Record<string, unknown>): boolean {
   return isBrowserAction(record(payload.specification)?.slug);
@@ -86,7 +87,7 @@ export interface BrowserActionOptions {
   assumeRole?: AssumeRole;
   /** The worker's log (stderr): action ids, slugs and codes only. */
   log?: (text: string) => void;
-  /** How long a delete-object claim settles before it is read back (CLAIM_SETTLE_MS); the tests use 0. */
+  /** How long a delete's claim settles before it is read back (CLAIM_SETTLE_MS); the tests use 0. */
   claimSettleMs?: number;
   /** The most bytes of plaintext one sealed result holds (SEALED_MAX_BYTES); the tests lower it. */
   sealMaxBytes?: number;
@@ -102,6 +103,7 @@ const DONE: Record<Action, string> = {
   "presign-download": "a download link was signed; the result is sealed to the requester",
   "presign-upload": "an upload form was signed; the result is sealed to the requester",
   "delete-object": "the delete was requested",
+  "delete-folder": "the folder was deleted",
 };
 
 const codeOf = (error: unknown): string => (error instanceof CommandError || error instanceof PlatformError || error instanceof StoreError ? error.code : "WORKER");
@@ -119,7 +121,7 @@ function logText(error: unknown): string {
 }
 
 /**
- * delete-object's message, kept in clear: the worker's own words for a refusal (they name the link,
+ * A delete's message, kept in clear: the worker's own words for a refusal (they name the link,
  * its prefix or access level, never a credential), and only the code for anything AWS or the
  * platform said (an S3 or STS message can name the role and the bucket).
  */
@@ -167,27 +169,35 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
   }
 
   /**
-   * delete-object's claim, as run-statement's (statement.ts claim()): read `pending` right before the
+   * A delete's claim, as run-statement's (statement.ts claim()): read `pending` right before the
    * PATCH, then, once it settled, read back: only the run whose token is stored runs. service-api has
    * no conditional update, so two runs that both read `pending` before either PATCH lands, one of them
    * reading its own token back before the other's PATCH lands, can still both run; closing that needs
-   * a compare-and-set on service-api. A second delete of the same key is what that window costs.
+   * a compare-and-set on service-api. A second delete of the same key or folder is what that window
+   * costs.
    */
-  async function claimAndSettle(linkId: string, actionId: string, token: string): Promise<boolean> {
+  async function claimAndSettle(linkId: string, actionId: string, token: string, slug: Action): Promise<boolean> {
     if ((await platform.getLinkAction(linkId, actionId)).status !== "pending") return false;
-    await platform.updateLinkAction(linkId, actionId, { status: "in_progress", results: { claim: token }, messages: [message("info", "delete-object started")] });
+    await platform.updateLinkAction(linkId, actionId, { status: "in_progress", results: { claim: token }, messages: [message("info", `${slug} started`)] });
     await settle();
     const after = await platform.getLinkAction(linkId, actionId);
     return after.status === "in_progress" && record(after.results)?.claim === token;
   }
 
-  /** The report of a run that ended: a read's result sealed; delete-object's in clear. */
+  /** The report of a run that ended: a read's result sealed; a delete's in clear. */
   function reportOf(command: Command, actionId: string, outcome: { data: unknown } | { error: unknown }): LinkActionReport {
     const slug = command.action;
-    if (slug === "delete-object") {
-      if ("data" in outcome) return { status: "success", results: outcome.data as Record<string, unknown>, messages: [message("info", DONE[slug])] };
+    if (DELETE_ACTIONS.has(slug)) {
+      if ("data" in outcome) {
+        const results = outcome.data as Record<string, unknown>;
+        // A folder S3 deleted only in part: failed, with its counts and code.
+        const code = record(results.error)?.code;
+        if (typeof code === "string") return { status: "failed", results, messages: [message("error", `${slug} failed: ${code}`)] };
+        return { status: "success", results, messages: [message("info", DONE[slug])] };
+      }
       const code = codeOf(outcome.error);
-      return { status: "failed", results: { key: command.key, status: "failed", message: deleteFailureMessage(outcome.error), error: { code } }, messages: [message("error", `${slug} failed: ${code}`)] };
+      const subject = slug === "delete-folder" ? { prefix: command.prefix } : { key: command.key };
+      return { status: "failed", results: { ...subject, status: "failed", message: deleteFailureMessage(outcome.error), error: { code } }, messages: [message("error", `${slug} failed: ${code}`)] };
     }
     let error = "error" in outcome ? outcome.error : undefined;
     if ("data" in outcome) {
@@ -235,8 +245,8 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
 
     const token = randomUUID();
     try {
-      if (slug === "delete-object") {
-        if (!(await claimAndSettle(linkId, actionId, token))) {
+      if (DELETE_ACTIONS.has(slug)) {
+        if (!(await claimAndSettle(linkId, actionId, token, slug))) {
           log(`[s3-browser] ${slug} ${actionId} left alone: another run holds it`);
           return { action_id: actionId, status: "ignored", code: "CLAIM_LOST", message: "another run holds the action" };
         }

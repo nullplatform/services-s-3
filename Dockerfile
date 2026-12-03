@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # services/s3 worker image: the aws-s3-bucket service and the S3 browser in one worker. The
-# controlplane agent dials it over gRPC and hands it every command: the S3 browser's six custom
+# controlplane agent dials it over gRPC and hands it every command: the S3 browser's seven custom
 # actions of the `connect` link are run by the worker itself, through the link's IAM role (and
 # only on a worker given S3_BROWSER_LINK_ROLE_ACCOUNT_ID); everything else runs the service's bash
 # entrypoint exactly as worker-bridge did. See worker/README.md.

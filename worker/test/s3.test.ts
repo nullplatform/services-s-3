@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { DeleteObjectCommand, ListObjectsV2Command, type S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
+import { Readable } from "node:stream";
+import { DeleteObjectCommand, DeleteObjectsCommand, ListObjectsV2Command, type S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import { createS3, defaultClientFactory, type StoreError, type Target } from "../src/s3";
 import { KEY_ID, SECRET, SESSION } from "./support";
 
@@ -293,5 +294,66 @@ describe("S3 store, downloads and deletes", () => {
     const error = (await failing.delete({ bucket: "b", region: "us-east-1", credentials: SESSION }, "a").catch((caught: unknown) => caught)) as StoreError;
     expect(error).toMatchObject({ status: 403, code: "AccessDenied" });
     expect(error.message).not.toContain(SESSION.sessionToken);
+  });
+});
+
+describe("S3 store, folder deletes", () => {
+  const target = { bucket: "b", region: "sa-east-1", credentials: SESSION };
+  const page = (keys: string[], next?: string) => ({ Contents: keys.map((Key) => ({ Key })), IsTruncated: Boolean(next), NextContinuationToken: next });
+
+  test("listKeys walks every level under the prefix, page by page, with the target's session", async () => {
+    const pages: Record<string, unknown> = { first: page(["docs/", "docs/a.txt"], "t1"), t1: page(["docs/2026/b.csv"]) };
+    const { factory, built, sent } = fakeClients((command) => pages[(command as ListObjectsV2Command).input.ContinuationToken ?? "first"]);
+    const s3 = createS3({ clientFactory: factory });
+    expect(await s3.listKeys(target, "docs/", 1000)).toEqual({ keys: ["docs/", "docs/a.txt", "docs/2026/b.csv"], more: false });
+    // No delimiter: the subfolders' keys too.
+    expect(sent.map((command) => (command as ListObjectsV2Command).input)).toEqual([
+      { Bucket: "b", Prefix: "docs/", MaxKeys: 1000, ContinuationToken: undefined },
+      { Bucket: "b", Prefix: "docs/", MaxKeys: 999, ContinuationToken: "t1" },
+    ]);
+    expect(built.every((entry) => (entry.config.credentials as { sessionToken?: string }).sessionToken === SESSION.sessionToken)).toBe(true);
+  });
+
+  test("listKeys stops one key past the cap: a large folder is never listed whole", async () => {
+    // S3 may answer a page with fewer keys than asked and still more to come.
+    const pages: Record<string, unknown> = { first: page(["a/1", "a/2"], "t1"), t1: page(["a/3"], "t2"), t2: page(["a/4", "a/5"], "t3") };
+    const { factory, sent } = fakeClients((command) => pages[(command as ListObjectsV2Command).input.ContinuationToken ?? "first"]);
+    const s3 = createS3({ clientFactory: factory });
+    expect(await s3.listKeys(target, "a/", 3)).toEqual({ keys: ["a/1", "a/2", "a/3"], more: true });
+    expect(sent.map((command) => (command as ListObjectsV2Command).input.MaxKeys)).toEqual([4, 2, 1]);
+    // Exactly the cap, and nothing after it: not more.
+    const exact = createS3({ clientFactory: fakeClients(() => page(["a/1", "a/2", "a/3"])).factory });
+    expect(await exact.listKeys(target, "a/", 3)).toEqual({ keys: ["a/1", "a/2", "a/3"], more: false });
+  });
+
+  test("deleteKeys sends one quiet DeleteObjects for those keys and answers S3's code for each key it could not delete", async () => {
+    const { factory, sent } = fakeClients(() => ({ Errors: [{ Key: "docs/a.txt", Code: "AccessDenied", Message: "Access Denied" }, { Key: "docs/b.txt" }] }));
+    const s3 = createS3({ clientFactory: factory });
+    expect(await s3.deleteKeys(target, ["docs/", "docs/a.txt", "docs/b.txt"])).toEqual(["AccessDenied", "S3"]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toBeInstanceOf(DeleteObjectsCommand);
+    expect((sent[0] as DeleteObjectsCommand).input).toEqual({ Bucket: "b", Delete: { Objects: [{ Key: "docs/" }, { Key: "docs/a.txt" }, { Key: "docs/b.txt" }], Quiet: true } });
+    expect(await createS3({ clientFactory: fakeClients(() => ({})).factory }).deleteKeys(target, ["docs/a.txt"])).toEqual([]);
+
+    const failing = createS3({
+      clientFactory: fakeClients(() => {
+        throw Object.assign(new Error(`not authorized (token ${SESSION.sessionToken})`), { name: "AccessDenied" });
+      }).factory,
+    });
+    const error = (await failing.deleteKeys(target, ["a"]).catch((caught: unknown) => caught)) as StoreError;
+    expect(error).toMatchObject({ status: 403, code: "AccessDenied" });
+    expect(error.message).not.toContain(SESSION.sessionToken);
+  });
+
+  test("the real SDK's DeleteObjects carries the checksum S3 requires, quiet, signed for the bucket's own address", async () => {
+    const requests: Array<{ method: string; hostname: string; query: Record<string, unknown>; headers: Record<string, string>; body: unknown }> = [];
+    const answer = '<?xml version="1.0" encoding="UTF-8"?><DeleteResult><Error><Key>docs/b.txt</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error></DeleteResult>';
+    const requestHandler = { handle: async (request: (typeof requests)[number]) => (requests.push(request), { response: { statusCode: 200, headers: { "content-type": "application/xml" }, body: Readable.from([Buffer.from(answer)]) } }) };
+    const s3 = createS3({ clientFactory: (config) => defaultClientFactory({ ...config, requestHandler } as never) });
+    expect(await s3.deleteKeys({ bucket: "link-bucket", region: "sa-east-1", credentials: SESSION }, ["docs/a.txt", "docs/b.txt"])).toEqual(["AccessDenied"]);
+    const [request] = requests;
+    expect([request!.method, request!.hostname, request!.query]).toEqual(["POST", "link-bucket.s3.sa-east-1.amazonaws.com", { delete: "" }]);
+    expect(Object.keys(request!.headers).some((name) => name === "content-md5" || name.startsWith("x-amz-checksum-"))).toBe(true);
+    expect(String(request!.body)).toContain("<Quiet>true</Quiet>");
   });
 });
