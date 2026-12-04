@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import Ajv from "ajv";
-import { ACTION_FIELDS, BROWSER_ACTIONS, SEALED_ACTIONS } from "../src/protocol";
+import { ACTION_FIELDS, BROWSER_ACTIONS, EPHEMERAL_ACTIONS, ephemeralFields, parseParameters } from "../src/protocol";
 import { CLIENT, baseLink, setup } from "./support";
 
 // The action specifications the service publishes (aws-s3-bucket/specs/links/connect/actions) and
@@ -10,7 +10,7 @@ import { CLIENT, baseLink, setup } from "./support";
 // makes (merged, as service-api merges them) valid against the results schema.
 
 const DIR = resolve(import.meta.dir, "../../aws-s3-bucket/specs/links/connect/actions");
-const specOf = (slug: string) => JSON.parse(readFileSync(resolve(DIR, `${slug}.json.tpl`), "utf8")) as { slug: string; type: string; parallelize: boolean; retryable: boolean; parameters: { schema: Record<string, unknown> }; results: { schema: Record<string, unknown> } };
+const specOf = (slug: string) => JSON.parse(readFileSync(resolve(DIR, `${slug}.json.tpl`), "utf8")) as { slug: string; type: string; parallelize: boolean; retryable: boolean; execution?: { mode: string; timeout_ms?: number }; parameters: { schema: Record<string, unknown> }; results: { schema: Record<string, unknown>; values?: Record<string, unknown> } };
 const ajv = new Ajv({ strict: false, allErrors: true });
 
 const PARAMETERS: Record<string, Record<string, unknown>> = {
@@ -29,26 +29,48 @@ describe("the published action specifications", () => {
       const spec = specOf(slug);
       expect([slug, spec.slug, spec.type, spec.parallelize, spec.retryable]).toEqual([slug, slug, "custom", true, false]);
       const schema = spec.parameters.schema as { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean };
-      expect(Object.keys(schema.properties).sort()).toEqual([...ACTION_FIELDS[slug]].sort());
+      // An ephemeral action's reply key comes with each execution, never in its parameters.
+      expect([slug, Object.keys(schema.properties).sort()]).toEqual([slug, (EPHEMERAL_ACTIONS.has(slug) ? ephemeralFields(slug) : ACTION_FIELDS[slug]).sort()]);
       expect(schema.additionalProperties).toBe(false);
-      expect(schema.required.includes("reply_key")).toBe(SEALED_ACTIONS.has(slug));
+      expect(schema.required.includes("reply_key")).toBe(false);
     }
   });
 
-  test("the parameters the explorer sends are valid; a bad reply key or an unknown field is not", () => {
+  test("the five reads are ephemeral, within service-api's limits; the deletes stay durable", () => {
+    for (const slug of BROWSER_ACTIONS) {
+      const spec = specOf(slug);
+      if (!EPHEMERAL_ACTIONS.has(slug)) {
+        expect([slug, spec.execution]).toEqual([slug, undefined]);
+        continue;
+      }
+      expect([slug, spec.execution?.mode]).toEqual([slug, "ephemeral"]);
+      // service-api accepts 1000..30000; search-objects asks S3 for up to S3_BROWSER_SEARCH_BUDGET_MS (8 s) and needs room for the checks.
+      const timeout = spec.execution!.timeout_ms!;
+      expect(Number.isInteger(timeout) && timeout >= 1000 && timeout <= 30000).toBe(true);
+      if (slug === "search-objects") expect(timeout).toBeGreaterThanOrEqual(15000);
+      // Nothing is ever stored on an ephemeral action: service-api refuses a results schema.
+      expect([slug, spec.results]).toEqual([slug, { schema: {}, values: {} }]);
+    }
+  });
+
+  test("the parameters the explorer sends are valid; a reply key or an unknown field is not", () => {
     for (const slug of BROWSER_ACTIONS) {
       const validate = ajv.compile(specOf(slug).parameters.schema);
-      const parameters = SEALED_ACTIONS.has(slug) ? { ...PARAMETERS[slug], reply_key: CLIENT.replyKey } : PARAMETERS[slug];
-      expect([slug, validate(parameters)]).toEqual([slug, true]);
-      expect(validate({ ...parameters, bucket: "victim" })).toBe(false);
-      if (SEALED_ACTIONS.has(slug)) {
-        expect(validate({ ...parameters, reply_key: "short" })).toBe(false);
-        expect(validate(PARAMETERS[slug])).toBe(false);
-      }
+      expect([slug, validate(PARAMETERS[slug])]).toEqual([slug, true]);
+      expect(validate({ ...PARAMETERS[slug], bucket: "victim" })).toBe(false);
+      expect(validate({ ...PARAMETERS[slug], reply_key: CLIENT.replyKey })).toBe(false);
     }
   });
 
-  test("every report the worker makes, success or failure, is valid against the results schema", async () => {
+  test("what the worker accepts from an execution is what the schema accepts", () => {
+    for (const slug of EPHEMERAL_ACTIONS) {
+      expect(parseParameters(slug, PARAMETERS[slug], { replyKey: CLIENT.replyKey }).reply_key).toBe(CLIENT.replyKey);
+      expect(() => parseParameters(slug, { ...PARAMETERS[slug], reply_key: CLIENT.replyKey }, { replyKey: CLIENT.replyKey })).toThrow("unexpected parameter(s): reply_key");
+      expect(() => parseParameters(slug, PARAMETERS[slug], { replyKey: undefined })).toThrow("reply_key is required");
+    }
+  });
+
+  test("every report the worker makes on a durable action, success or failure, is valid against the results schema", async () => {
     const scenarios: Array<[string, Parameters<typeof setup>[1], Parameters<typeof setup>[0]?]> = [
       ["success", { allowWrites: true }],
       ["refused after the claim", { allowWrites: true, grants: () => false }],
@@ -56,7 +78,8 @@ describe("the published action specifications", () => {
       ["outside the prefix", { allowWrites: true }, { "lnk-1": baseLink({ attributes: { path_prefix: "other/" } }) }],
     ];
     for (const [name, options, links] of scenarios) {
-      for (const slug of BROWSER_ACTIONS) {
+      // The durable ones: an ephemeral action stores no results (a durable read still in flight is reported against `{}`).
+      for (const slug of BROWSER_ACTIONS.filter((slug) => !EPHEMERAL_ACTIONS.has(slug))) {
         const env = setup(links, options);
         const parameters = name === "refused before the claim" ? { ...PARAMETERS[slug], unexpected: 1 } : PARAMETERS[slug];
         const ran = await env.run(slug, parameters);

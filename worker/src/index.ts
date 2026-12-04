@@ -7,6 +7,7 @@
 import { main } from "@nullplatform/plugin";
 import { bridgeConfigOf, type Mirror } from "./bridge";
 import { createBrowserActionHandler } from "./browserAction";
+import { createEphemeralActionHandler } from "./ephemeral";
 import { createPlatform } from "./platform";
 import { createWorker } from "./plugin";
 import { createS3 } from "./s3";
@@ -32,21 +33,26 @@ const list = (value: string | undefined, fallback: string) =>
 const serving = env.NP_AGENT_PLUGIN?.trim() === "np-agent-v1" || Boolean(env.NP_GRPC_LISTEN?.trim());
 const stderrOnly: Mirror = { stdout: (text) => void process.stderr.write(text), stderr: (text) => void process.stderr.write(text) };
 
+// One platform client, store and configuration for the durable and the ephemeral actions: they share the token and the caches.
+const browser = {
+  platform: createPlatform({ apiUrl: env.NP_API_URL, apiKey: env.NP_API_KEY }),
+  store: createS3({ downloadTtlSeconds: Number(env.S3_BROWSER_DOWNLOAD_TTL_SECONDS ?? 300), viewTtlSeconds: Number(env.S3_BROWSER_VIEW_TTL_SECONDS ?? 60), uploadTtlSeconds: Number(env.S3_BROWSER_UPLOAD_TTL_SECONDS ?? 300), searchBudgetMs: Number(env.S3_BROWSER_SEARCH_BUDGET_MS ?? 8000) }),
+  config: {
+    specifications: list(env.S3_BROWSER_SPECIFICATIONS, "aws-s3-bucket*"),
+    allowWrites: env.S3_BROWSER_ALLOW_WRITES === "1",
+    uploadMaxBytes: env.S3_BROWSER_UPLOAD_MAX_BYTES ? Number(env.S3_BROWSER_UPLOAD_MAX_BYTES) : undefined,
+    // The links' roles live in this account. Unset: this worker is not the S3 browser's, and leaves its actions alone.
+    linkRole: { accountId: env.S3_BROWSER_LINK_ROLE_ACCOUNT_ID, partition: env.S3_BROWSER_LINK_ROLE_PARTITION || "aws" },
+  },
+};
+
 const worker = createWorker({
   package: { name: env.NP_PACKAGE_NAME ?? "worker", version: env.NP_PACKAGE_VERSION ?? "0.0.0" },
-  sources: list(env.NP_AGENT_SOURCES, "service,telemetry"),
+  // service_ephemeral: the channel opts into the synchronous executions of the ephemeral reads (notifications-api delivers them without storing them).
+  sources: list(env.NP_AGENT_SOURCES, "service,telemetry,service_ephemeral"),
   commandTypes: list(env.NP_COMMAND_TYPES, "scope,service,action"),
-  browser: createBrowserActionHandler({
-    platform: createPlatform({ apiUrl: env.NP_API_URL, apiKey: env.NP_API_KEY }),
-    store: createS3({ downloadTtlSeconds: Number(env.S3_BROWSER_DOWNLOAD_TTL_SECONDS ?? 300), viewTtlSeconds: Number(env.S3_BROWSER_VIEW_TTL_SECONDS ?? 60), uploadTtlSeconds: Number(env.S3_BROWSER_UPLOAD_TTL_SECONDS ?? 300), searchBudgetMs: Number(env.S3_BROWSER_SEARCH_BUDGET_MS ?? 8000) }),
-    config: {
-      specifications: list(env.S3_BROWSER_SPECIFICATIONS, "aws-s3-bucket*"),
-      allowWrites: env.S3_BROWSER_ALLOW_WRITES === "1",
-      uploadMaxBytes: env.S3_BROWSER_UPLOAD_MAX_BYTES ? Number(env.S3_BROWSER_UPLOAD_MAX_BYTES) : undefined,
-      // The links' roles live in this account. Unset: this worker is not the S3 browser's, and leaves its actions alone.
-      linkRole: { accountId: env.S3_BROWSER_LINK_ROLE_ACCOUNT_ID, partition: env.S3_BROWSER_LINK_ROLE_PARTITION || "aws" },
-    },
-  }),
+  browser: createBrowserActionHandler(browser),
+  ephemeral: createEphemeralActionHandler(browser),
   bridge: { ...bridgeConfigOf(startEnv), ...(serving ? {} : { mirror: stderrOnly }) },
 });
 

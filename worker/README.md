@@ -57,10 +57,53 @@ the bucket name a link policy is built from (`scripts/aws/build_permissions_cont
 can therefore point its own link's policy at another application's bucket. Treat `agent:run_command` on this agent as
 full control of every service and link it manages (see [Residual risks](#residual-risks)).
 
+## The ephemeral-action route: the reads, answered in the same call
+
+The five reads (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`) declare
+`"execution": { "mode": "ephemeral", "timeout_ms": … }` in their specifications, and their parameters no longer carry
+`reply_key`. Creating one is asking for the permission: service-api notifies nobody, on create or on approval. The
+explorer runs it, as many times as the permission holds, and the answer never touches the platform:
+
+```
+explorer ── POST /link/{id}/action {specification_id, parameters} ──▶ service-api: pending (granted) | pending_create (approval)
+explorer ── POST /link/{id}/action/{actionId}/execute {reply_key} ──▶ service-api: creator? permission? ── records a running execution
+service-api ── POST /notification source service_ephemeral, sync, responder_only, never stored ──▶ agent ──▶ this worker
+worker ── GET the execution, the action, the link, its action specifications ── /authz ── link's service ── STS AssumeRole ──▶ S3
+worker ── stdout {ok: true, sealed} | {ok: false, code, sealed?} ──▶ agent ──▶ notifications-api ──▶ service-api ──▶ explorer (same HTTP call)
+```
+
+Per delivery ([`src/ephemeral.ts`](src/ephemeral.ts)), failing closed, every refusal an answer (`ok: false`):
+
+1. Every `action: "service:action:execute"` is this route's, whatever its slug: none reaches the durable route or bash.
+   A worker without `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` answers `LINK_ROLE_NOT_CONFIGURED` without a call.
+2. An execution id is taken in this process before the first await (`ALREADY_TAKEN` for a second delivery).
+3. `GET /link/{id}/action/{id}/execution/{executionId}`: `running` (`EXECUTION_NOT_RUNNING`), of this action, run by the
+   user the delivery names (`EXECUTION_MISMATCH`), and its `parameters_digest` is the sha256 of the delivered
+   parameters' canonical JSON ([`src/digest.ts`](src/digest.ts), `safe-stable-stringify` as service-api;
+   `PARAMETERS_MISMATCH`). The parameters come from the delivery because service-api may hide them from this
+   worker's reads; the digest is what binds them to what the creator asked for.
+4. The action: this link's, `execution_mode: ephemeral` (`ACTION_NOT_EPHEMERAL`), created by the executor
+   (`NOT_ACTION_CREATOR`); its specification one of the five reads of the link specification (`NOT_A_BROWSER_ACTION`);
+   the link open (`LINK_NOT_READY`); the parameters valid without `reply_key`, and the execution's reply key usable
+   (`BAD_REQUEST`).
+5. `/authz`, the link's role and the operation, exactly as for a durable action (below).
+
+The answer is sealed to the execution's reply key (seal v1, bound to the action id: a fresh key per execution keeps
+executions apart). `code` is always `^[A-Z][A-Z0-9_]{0,63}$`, what service-api records on the execution: the worker's
+own codes as they are, an AWS error name in upper snake case (`NoSuchKey` → `NO_SUCH_KEY`; the original is in the
+sealed details). A refusal before the reply key is known to be usable carries the code alone. Nothing is PATCHed:
+the execution row (who, when, status, code) is service-api's. The deletes stay durable (their outcome is kept on the
+action), and a durable delivery of an ephemeral action is left alone (`ACTION_IS_EPHEMERAL`).
+
+The agent channel opts in with `service_ephemeral` in its sources (`NP_AGENT_SOURCES`, default
+`service,telemetry,service_ephemeral`). Needs main-service-api's ephemeral link actions and notifications-api's
+`service_ephemeral` source; until both are deployed the five specifications must not be registered with `execution`.
+
 ## The browser-action route: the S3 browser
 
 A developer browses the S3 buckets linked to their application from the S3 explorer UI plugin. Every operation is a
-custom action of the link, declared by the service in
+custom action of the link (the five reads are ephemeral, see above: this route runs them only for an action created
+before their specifications were), declared by the service in
 [`aws-s3-bucket/specs/links/connect/actions/`](../aws-s3-bucket/specs/links/connect/actions) (`custom`, `parallelize: true`,
 `retryable: false`):
 

@@ -1,6 +1,6 @@
 /**
  * The little the S3 browser reads from nullplatform, and the one thing it writes: the link action
- * it runs (read back, then reported on), the link and its action specifications, the link's
+ * it runs (read back, then reported on; an ephemeral one's execution read back, never written), the link and its action specifications, the link's
  * service and that service's specification, and whether the user who created the action holds a
  * permission on the link. Calls use the agent's API key (NP_API_KEY, injected at spawn), so the
  * worker can only ever see its own organization: that is the tenancy check.
@@ -48,6 +48,21 @@ export interface LinkAction {
   results?: Record<string, unknown> | null;
   /** The user service-api recorded as the action's creator. */
   created_by?: string | null;
+  /** `durable` (today's actions, notified and reported on) or `ephemeral` (a permission run through executions); absent on a service-api that predates it. */
+  execution_mode?: string;
+}
+
+/**
+ * One run of an ephemeral link action as service-api records it
+ * (`GET /link/{id}/action/{id}/execution/{id}`): never its parameters or its answer.
+ */
+export interface LinkActionExecution {
+  id: string;
+  action_id?: string;
+  executed_by?: string | null;
+  status?: string;
+  /** sha256 (hex) of the canonical JSON of the parameters the execution was started with (digest.ts). */
+  parameters_digest?: string | null;
 }
 
 /** What the worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged into what is stored. */
@@ -66,6 +81,8 @@ export interface Platform {
   getLinkAction(linkId: string, actionId: string): Promise<LinkAction>;
   /** The action specifications of a link specification: cached like a specification, unless `fresh`. */
   listLinkActionSpecifications(linkSpecificationId: string, options?: { fresh?: boolean }): Promise<Specification[]>;
+  /** An execution of an ephemeral link action, never cached: it decides whether a synchronous delivery is genuine. */
+  getLinkActionExecution(linkId: string, actionId: string, executionId: string): Promise<LinkActionExecution>;
   /** Reports status, results and messages of a link action. */
   updateLinkAction(linkId: string, actionId: string, report: LinkActionReport): Promise<void>;
   /** Whether a user holds a platform action at an NRN (`GET /authz?nrn=&action=&user_id=`). Never cached. */
@@ -154,6 +171,7 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
       if (uncached) cache.set(path, { value: page, expiresAt: now() + specificationTtlMs });
       return page.results ?? [];
     },
+    getLinkActionExecution: (linkId, actionId, executionId) => fresh<LinkActionExecution>(`${linkActionPath(linkId, actionId)}/execution/${encodeURIComponent(executionId)}`),
     updateLinkAction: (linkId, actionId, report) => patch(linkActionPath(linkId, actionId), report),
     // authz answers `{ granted }` with a 200 either way; only an explicit true is a yes.
     isActionGranted: async (userId, action, nrn) =>

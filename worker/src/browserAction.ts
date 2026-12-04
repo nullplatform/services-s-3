@@ -106,7 +106,7 @@ const DONE: Record<Action, string> = {
   "delete-folder": "the folder was deleted",
 };
 
-const codeOf = (error: unknown): string => (error instanceof CommandError || error instanceof PlatformError || error instanceof StoreError ? error.code : "WORKER");
+export const codeOf = (error: unknown): string => (error instanceof CommandError || error instanceof PlatformError || error instanceof StoreError ? error.code : "WORKER");
 
 /**
  * What the worker's log may say about an error: its code and status, and only for a failed call to
@@ -114,7 +114,7 @@ const codeOf = (error: unknown): string => (error instanceof CommandError || err
  * A refusal's message can quote a key or a prefix, and S3's or an unexpected error's could quote
  * anything, so they stay out.
  */
-function logText(error: unknown): string {
+export function logText(error: unknown): string {
   const { status, code, message: text } = describe(error);
   if (error instanceof PlatformError && status >= 500) return `${code} (${status}): ${text}`;
   return `${code} (${status})`;
@@ -128,7 +128,17 @@ function logText(error: unknown): string {
 const deleteFailureMessage = (error: unknown): string => (error instanceof CommandError ? error.message : `the delete failed (${codeOf(error)})`);
 
 /** Whether the worker can assume a link's role at all; without an account it is not the S3 browser's worker. */
-const hasLinkRoleAccount = (config: HandlerConfig): boolean => typeof config.linkRole?.accountId === "string" && config.linkRole.accountId.trim() !== "";
+export const hasLinkRoleAccount = (config: HandlerConfig): boolean => typeof config.linkRole?.accountId === "string" && config.linkRole.accountId.trim() !== "";
+
+/**
+ * The slug of the link action specification `specificationId` among the action specifications of
+ * the link's specification: from the cache, then fresh (a specification created since). Never a
+ * slug a notification carries.
+ */
+export async function actionSlugOf(platform: Platform, linkSpecificationId: string, specificationId: unknown): Promise<string | undefined> {
+  const find = (specifications: Array<{ id: string; slug?: string }>) => specifications.find((specification) => specification.id === specificationId)?.slug;
+  return find(await platform.listLinkActionSpecifications(linkSpecificationId)) ?? find(await platform.listLinkActionSpecifications(linkSpecificationId, { fresh: true }));
+}
 
 export function createBrowserActionHandler({ platform, store, config, assumeRole = createAssumeRole(), log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, sealMaxBytes = SEALED_MAX_BYTES }: BrowserActionOptions): BrowserActionHandler {
   // In this process, an action id is taken before the first await, so a second delivery while the
@@ -136,12 +146,6 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
   // longer has it `pending`, and that is what turns any later delivery away.
   const claimed = new Set<string>();
   const settle = () => new Promise<void>((resolve) => setTimeout(resolve, claimSettleMs));
-
-  /** The link action specification `id` belongs to, from the cache, then fresh (a specification created since). */
-  async function actionSlugOf(linkSpecificationId: string, specificationId: unknown): Promise<string | undefined> {
-    const find = (specifications: Array<{ id: string; slug?: string }>) => specifications.find((specification) => specification.id === specificationId)?.slug;
-    return find(await platform.listLinkActionSpecifications(linkSpecificationId)) ?? find(await platform.listLinkActionSpecifications(linkSpecificationId, { fresh: true }));
-  }
 
   /**
    * The action as service-api has it: `pending`, of this link, of one of the S3 browser's action
@@ -154,10 +158,12 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
     if (action.status !== "pending") throw new CommandError(`action ${actionId} is ${action.status ?? "unknown"}, not pending`, 409, "ACTION_NOT_PENDING");
     // service-api reads an action by its id alone (ActionController.read): the link in the path only authorizes the read.
     if (String(action.link_id ?? "") !== linkId) throw new CommandError(`action ${actionId} is not an action of link ${linkId}`, 403, "NOT_A_BROWSER_ACTION");
+    // An ephemeral action is a permission: it runs only through an execution service-api records (ephemeral.ts), never from this delivery.
+    if (action.execution_mode === "ephemeral") throw new CommandError(`action ${actionId} is ephemeral: it runs only through its executions`, 409, "ACTION_IS_EPHEMERAL");
     const link = await platform.getLink(linkId);
     if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
     // By the specification's id, never by a slug the notification carries.
-    const slug = await actionSlugOf(link.specification_id, action.specification_id);
+    const slug = await actionSlugOf(platform, link.specification_id, action.specification_id);
     if (!isBrowserAction(slug)) throw new CommandError(`action ${actionId} is not one of the link's S3 browser actions`, 403, "NOT_A_BROWSER_ACTION");
     checkOpen(link, linkId);
     const command = parseParameters(slug, action.parameters);
