@@ -1,6 +1,9 @@
 /**
- * The image's worker: one plugin, two routes, tried in order.
+ * The image's worker: one plugin, three routes, tried in order.
  *
+ *   0. ephemeral-action: every `service:action:execute` delivery, the synchronous execution of an
+ *      ephemeral S3 browser read (ephemeral.ts). Answered on stdout in the same call, sealed to the
+ *      execution's reply key; never a PATCH, and never bash, whatever its slug.
  *   1. browser-action: the S3 browser's seven custom actions of the aws-s3-bucket `connect` link
  *      (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`,
  *      `delete-object`, `delete-folder`), matched by `specification.slug` alone. Run here
@@ -15,6 +18,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { definePlugin, execute, type Plugin, type Route } from "@nullplatform/plugin";
 import { type BridgeConfig, type Mirror, type Spawn, runEntrypoint } from "./bridge";
 import { type BrowserActionHandler, isBrowserActionPayload } from "./browserAction";
+import { type EphemeralActionHandler, isEphemeralPayload } from "./ephemeral";
 
 export interface WorkerOptions {
   /** NP_PACKAGE_NAME (default `worker`) and NP_PACKAGE_VERSION (default `0.0.0`), as the bridge named itself. */
@@ -25,6 +29,8 @@ export interface WorkerOptions {
   commandTypes: string[];
   /** The S3 browser's link actions (browserAction.ts). */
   browser: BrowserActionHandler;
+  /** The S3 browser's ephemeral executions (ephemeral.ts). */
+  ephemeral: EphemeralActionHandler;
   bridge: BridgeConfig & { spawn?: Spawn; mirror?: Mirror };
 }
 
@@ -37,6 +43,15 @@ export function browserActionRoute(handler: BrowserActionHandler): Route {
     match: (payload) => isBrowserActionPayload(payload),
     // The outcome is on the action itself (a read's sealed); the agent only gets a summary without parameters or results.
     // No streamed output: every emitted line becomes a partial update on the caller's response.
+    handler: async (payload) => ({ stdout: JSON.stringify(await handler(payload)) }),
+  };
+}
+
+export function ephemeralActionRoute(handler: EphemeralActionHandler): Route {
+  return {
+    name: "ephemeral-action",
+    match: (payload) => isEphemeralPayload(payload),
+    // The answer itself, sealed: service-api hands it back to the requester in the same call and stores none of it.
     handler: async (payload) => ({ stdout: JSON.stringify(await handler(payload)) }),
   };
 }
@@ -56,7 +71,7 @@ export function createWorker(options: WorkerOptions): Plugin {
   const plugin = definePlugin({
     package: options.package,
     agent,
-    routes: [browserActionRoute(options.browser), bridgeRoute(options.bridge)],
+    routes: [ephemeralActionRoute(options.ephemeral), browserActionRoute(options.browser), bridgeRoute(options.bridge)],
     // The bridge's manifest fields, which the SDK's describe has no place for (no route declares a
     // channel, and its Capabilities always answer `action`): printed beside it, as the bridge did.
     tooling: { command_types: options.commandTypes, agent },

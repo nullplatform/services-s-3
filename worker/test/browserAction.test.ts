@@ -3,7 +3,7 @@ import { DeleteObjectsCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
 import { isBrowserActionPayload } from "../src/browserAction";
-import { BROWSER_ACTIONS } from "../src/protocol";
+import { BROWSER_ACTIONS, EPHEMERAL_ACTIONS } from "../src/protocol";
 import { createWorker } from "../src/plugin";
 import { createS3, type ObjectStore, type Target } from "../src/s3";
 import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, notificationOf, recordingStore, roleLink, setup } from "./support";
@@ -627,6 +627,7 @@ describe("routing: bash never sees the seven", () => {
         sources: ["service"],
         commandTypes: ["action"],
         browser: env.handler,
+        ephemeral: env.ephemeral,
         bridge: { ...bridgeConfigOf({ NP_SCOPE_ENTRYPOINT: "/app/entrypoint" }), spawn: async (argv): Promise<EntrypointRun> => (spawned.push(argv), { exitCode: 0, stdout: "", stderr: "" }), mirror: { stdout: () => {}, stderr: () => {} } },
       });
       const log: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
@@ -638,6 +639,15 @@ describe("routing: bash never sees the seven", () => {
         expect(JSON.parse(JSON.parse(output).data.stdout)).toMatchObject({ action_id: id, status: linkRole.accountId ? "success" : "ignored" });
         // Even without an id or a link, the slug alone keeps it away from bash.
         await handle(worker, JSON.stringify({ notification: { specification: { slug } } }), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
+      }
+      // An ephemeral execution of any slug, the deletes and unknown ones included, is the ephemeral route's.
+      for (const slug of [...BROWSER_ACTIONS, "rotate-key", "anything"]) {
+        const { payload } = env.startExecution(slug, PARAMETERS[slug] ?? {});
+        const { success, output } = await handle(worker, JSON.stringify({ notification: payload }), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
+        expect(success).toBe(true);
+        // The ephemeral route's answer: a read runs (on a configured worker), anything else is refused.
+        const answer = JSON.parse(JSON.parse(output).data.stdout);
+        expect([slug, answer.ok]).toEqual([slug, Boolean(linkRole.accountId) && EPHEMERAL_ACTIONS.has(slug as never)]);
       }
       expect(spawned).toEqual([]);
     }

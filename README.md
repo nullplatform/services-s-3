@@ -194,13 +194,15 @@ Links use static IAM access keys for the application. Rotate by re-creating the 
 
 The S3 browser (the explorer UI plugin) does not use the nullplatform catalog. Every operation is a custom action of the link (`specs/links/connect/actions/`): the explorer creates it on the link (`POST /link/{id}/action`), service-api notifies the agent once the action is `pending` (after any approval configured on `service:action:create`), the image's worker runs it, and the explorer polls the action until it ends.
 
-| Action | Parameters | Needs on the link | Result |
+The five reads are **ephemeral** (`"execution": { "mode": "ephemeral" }` in their specifications): creating one only asks for the permission (an approval on `service:action:create` may hold it), and the explorer runs it with `POST /link/{id}/action/{actionId}/execute { reply_key }` as many times as the permission holds. service-api delivers each execution synchronously (notifications-api source `service_ephemeral`, never stored) and the worker's sealed answer comes back in the same call; nothing of it is kept on the action. The deletes stay durable. See [worker/README.md](worker/README.md#the-ephemeral-action-route-the-reads-answered-in-the-same-call).
+
+| Action | Parameters (the reads' `reply_key` comes with each execution) | Needs on the link | Result |
 |---|---|---|---|
-| `list-objects` | `prefix?`, `token?`, `limit?`, `reply_key` | `service:link:read` | sealed |
-| `search-objects` | `prefix?`, `query`, `token?`, `limit?`, `reply_key` | `service:link:read` | sealed |
-| `head-object` | `key`, `reply_key` | `service:link:read` | sealed |
-| `presign-download` | `key`, `disposition?`, `reply_key` | `service:link:read` | sealed (a link valid 5 minutes, 1 for `inline`) |
-| `presign-upload` | `key`, `size`, `content_type?`, `reply_key` | `service:link:write` | sealed (a form valid 5 minutes) |
+| `list-objects` | `prefix?`, `token?`, `limit?` | `service:link:read` | sealed |
+| `search-objects` | `prefix?`, `query`, `token?`, `limit?` | `service:link:read` | sealed |
+| `head-object` | `key` | `service:link:read` | sealed |
+| `presign-download` | `key`, `disposition?` | `service:link:read` | sealed (a link valid 5 minutes, 1 for `inline`) |
+| `presign-upload` | `key`, `size`, `content_type?` | `service:link:write` | sealed (a form valid 5 minutes) |
 | `delete-object` | `key` | `service:link:write` | in clear: `key`, `status`, `message` |
 | `delete-folder` | `prefix` (a folder, ending in `/`) | `service:link:write` | in clear: `prefix`, `status`, `deleted` and `failed` counts, `message` (never a key) |
 
