@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/nullplatform/services-s-3/compare/v0.6.1...v0.6.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update dependency opentofu/opentofu to v1.13.11 ([#69](https://github.com/nullplatform/services-s-3/issues/69)) ([7c113cc](https://github.com/nullplatform/services-s-3/commit/7c113ccf6702f73119285496b7f8fadeb8f15c2a))
+
 ## [0.6.1](https://github.com/nullplatform/services-s-3/compare/v0.6.0...v0.6.1) (2026-11-16)
 
 
