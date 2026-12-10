@@ -1,0 +1,50 @@
+import { describe, expect, test } from "bun:test";
+import { SettingError, browserSettingsOf } from "../src/settings";
+
+describe("the S3 browser's numeric settings", () => {
+  test("unset or blank: the defaults, and no upload cap of its own (the handler's default applies)", () => {
+    for (const env of [{}, { S3_BROWSER_UPLOAD_MAX_BYTES: "", S3_BROWSER_DOWNLOAD_TTL_SECONDS: "  " }]) {
+      expect(browserSettingsOf(env)).toEqual({ downloadTtlSeconds: 300, viewTtlSeconds: 60, uploadTtlSeconds: 300, searchBudgetMs: 8000, uploadMaxBytes: undefined });
+    }
+  });
+
+  test("positive whole numbers are taken as given", () => {
+    const env = { S3_BROWSER_DOWNLOAD_TTL_SECONDS: "120", S3_BROWSER_VIEW_TTL_SECONDS: "30", S3_BROWSER_UPLOAD_TTL_SECONDS: " 600 ", S3_BROWSER_SEARCH_BUDGET_MS: "2000", S3_BROWSER_UPLOAD_MAX_BYTES: "1048576" };
+    expect(browserSettingsOf(env)).toEqual({ downloadTtlSeconds: 120, viewTtlSeconds: 30, uploadTtlSeconds: 600, searchBudgetMs: 2000, uploadMaxBytes: 1048576 });
+  });
+
+  test("anything else is refused, naming the setting and the value", () => {
+    const names = ["S3_BROWSER_DOWNLOAD_TTL_SECONDS", "S3_BROWSER_VIEW_TTL_SECONDS", "S3_BROWSER_UPLOAD_TTL_SECONDS", "S3_BROWSER_SEARCH_BUDGET_MS", "S3_BROWSER_UPLOAD_MAX_BYTES"];
+    for (const name of names) {
+      for (const value of ["100MB", "5m", "0", "-1", "1.5", "1e6", "0x10", "Infinity", "NaN", "99999999999999999999"]) {
+        const error = (() => {
+          try {
+            browserSettingsOf({ [name]: value });
+          } catch (caught) {
+            return caught;
+          }
+        })();
+        expect(error).toBeInstanceOf(SettingError);
+        expect((error as Error).message).toContain(name);
+        expect((error as Error).message).toContain(JSON.stringify(value));
+      }
+    }
+  });
+
+  test("a presign lifetime is at most a week, S3's limit for a presigned URL: longer is refused at startup", () => {
+    const week = { S3_BROWSER_DOWNLOAD_TTL_SECONDS: "604800", S3_BROWSER_VIEW_TTL_SECONDS: "604800", S3_BROWSER_UPLOAD_TTL_SECONDS: "604800" };
+    expect(browserSettingsOf(week)).toMatchObject({ downloadTtlSeconds: 604800, viewTtlSeconds: 604800, uploadTtlSeconds: 604800 });
+    for (const name of Object.keys(week)) {
+      expect(() => browserSettingsOf({ [name]: "604801" })).toThrow(new SettingError(`${name} must be at most 604800 seconds, not 604801`));
+    }
+    // Not a presign lifetime: no such limit.
+    expect(browserSettingsOf({ S3_BROWSER_SEARCH_BUDGET_MS: "999999", S3_BROWSER_UPLOAD_MAX_BYTES: "999999999" })).toMatchObject({ searchBudgetMs: 999999, uploadMaxBytes: 999999999 });
+  });
+
+  test("the worker does not start with a setting that does not parse, and says which", async () => {
+    const child = Bun.spawn(["bun", "src/index.ts", "--describe"], { cwd: `${import.meta.dir}/..`, env: { ...process.env, NODE_OPTIONS: "", S3_BROWSER_UPLOAD_MAX_BYTES: "100MB" }, stdout: "pipe", stderr: "pipe" });
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    expect(code).toBe(1);
+    expect(stderr).toContain('[s3-browser] not starting: S3_BROWSER_UPLOAD_MAX_BYTES must be a positive whole number of bytes, not "100MB"');
+  });
+});
