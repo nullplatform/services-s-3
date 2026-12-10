@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/nullplatform/services-s-3/compare/v0.6.2...v0.7.0) (2026-12-10)
+
+
+### Features
+
+* s3 browser worker and aws-s3-bucket link roles ([#62](https://github.com/nullplatform/services-s-3/issues/62)) ([c39e2b3](https://github.com/nullplatform/services-s-3/commit/c39e2b32a11ab03930dc554aeed72b0e82127988))
+
 ## [0.6.2](https://github.com/nullplatform/services-s-3/compare/v0.6.1...v0.6.2) (2026-12-09)
 
 
