@@ -161,8 +161,15 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
   };
 }
 
+/**
+ * The service specifications the S3 browser accepts when `S3_BROWSER_SPECIFICATIONS` is unset: the copies an
+ * organization registered from this repository (`aws-s3-bucket…`) and the published global package, whose
+ * specification slug is the package slug `np-aws-s3-bucket`.
+ */
+export const DEFAULT_SPECIFICATIONS: readonly string[] = ["aws-s3-bucket*", "np-aws-s3-bucket*"];
+
 /** `aws-s3-bucket*` accepts every flavour of the specification; a bare slug must match exactly. */
-export function matchesSpecification(slug: string | undefined, patterns: string[]): boolean {
+export function matchesSpecification(slug: string | undefined, patterns: readonly string[]): boolean {
   return patterns.some((pattern) => (pattern.endsWith("*") ? String(slug ?? "").startsWith(pattern.slice(0, -1)) : slug === pattern));
 }
 
@@ -174,7 +181,7 @@ export interface ResolvedBucket {
 }
 
 /** The bucket a service points at, after checking it is an S3 bucket at all. */
-export async function resolveBucket(platform: Platform, serviceId: string, specifications: string[]): Promise<ResolvedBucket> {
+export async function resolveBucket(platform: Platform, serviceId: string, specifications: readonly string[]): Promise<ResolvedBucket> {
   const service = await platform.getService(serviceId);
   if (!service.specification_id) throw new PlatformError(`service ${serviceId} has no specification`, 400, "NOT_A_BUCKET");
   const specification = await platform.getSpecification(service.specification_id);

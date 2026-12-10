@@ -7,7 +7,7 @@
 import { main } from "@nullplatform/plugin";
 import { bridgeConfigOf, type Mirror } from "./bridge";
 import { createBrowserActionHandler } from "./browserAction";
-import { createPlatform } from "./platform";
+import { DEFAULT_SPECIFICATIONS, createPlatform } from "./platform";
 import { createWorker } from "./plugin";
 import { createS3 } from "./s3";
 import { browserSettingsOf } from "./settings";
@@ -50,7 +50,7 @@ const worker = createWorker({
     platform: createPlatform({ apiUrl: env.NP_API_URL, apiKey: env.NP_API_KEY }),
     store: createS3({ downloadTtlSeconds: settings.downloadTtlSeconds, viewTtlSeconds: settings.viewTtlSeconds, uploadTtlSeconds: settings.uploadTtlSeconds, searchBudgetMs: settings.searchBudgetMs }),
     config: {
-      specifications: list(env.S3_BROWSER_SPECIFICATIONS, "aws-s3-bucket*"),
+      specifications: list(env.S3_BROWSER_SPECIFICATIONS, DEFAULT_SPECIFICATIONS.join(",")),
       allowWrites: env.S3_BROWSER_ALLOW_WRITES === "1",
       uploadMaxBytes: settings.uploadMaxBytes,
       // The links' roles live in this account. Unset: this worker is not the S3 browser's, and leaves its actions alone.

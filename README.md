@@ -9,7 +9,7 @@ The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo ope
 - Provisions an S3 bucket via OpenTofu (versioning, server-side encryption, public access block, optional server access logs to a separate bucket)
 - Creates a dedicated IAM user per link with an inline policy scoped to the bucket (and optional path prefix), and, while the installation configures who may assume it (`link_role_trusted_principals`), a dedicated IAM role with the same policy for the S3 browser. There is no per-link switch: every link can be browsed
 - Exposes `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` per link (each linked app gets its own IAM user), plus `BUCKET_NAME` / `BUCKET_ARN` / `BUCKET_REGION` from the service itself. The link's role is not exposed to the app credentials: its role is for the S3 browser's link actions, which the image's worker runs, and the app cannot assume it
-- Declares the S3 browser's seven custom link actions (`specs/links/connect/actions/`; created per organization, not published with the package). The image's worker runs them through the link's role, checks the user who created each one against the link's own permissions, and seals every read's result to the browser tab that asked for it
+- Declares the S3 browser's seven custom link actions (`specs/links/connect/actions/`; the published package does not include them, see [How the package is published](#how-the-package-is-published)). The image's worker runs them through the link's role, checks the user who created each one against the link's own permissions, and seals every read's result to the browser tab that asked for it
 - Stores per-instance OpenTofu state in a dedicated bucket (`np-service-<SERVICE_ID>`) with native S3 locking (`use_lockfile=true`)
 
 ## Repository Layout
@@ -175,7 +175,7 @@ The S3 browser's link actions need one more agent channel, to an agent whose AWS
 
 Every release publishes a new revision of the package from this repository, in the same run that pushes the worker image ([`.github/workflows/release.yml`](./.github/workflows/release.yml)): the `publish-package` job applies [`aws-s3-bucket/publish`](./aws-s3-bucket/publish), a stack on tofu-modules' `service_package_publish`, which pins this tag's specs and the image by digest. The package version is the release tag, as for the image.
 
-The published revision does not carry the S3 browser's seven link actions: `service_package_publish` publishes the service and link specifications and `specs/actions/`, not the actions under `specs/links/connect/actions/`. An organization that turns on the S3 browser creates those seven action specifications under its link specification from these templates (see [The S3 browser: link actions](#the-s3-browser-link-actions)).
+The published revision does not include the S3 browser's seven link action specifications: `service_package_publish` publishes the service and link specifications and `specs/actions/`, not `specs/links/connect/actions/`. So an organization that uses the published package does not get the S3 browser's actions. The explorer needs those seven specifications under the link specification of a package the organization manages itself (see [The S3 browser: link actions](#the-s3-browser-link-actions)).
 
 ## Important considerations
 
@@ -198,6 +198,8 @@ Links use static IAM access keys for the application. Rotate by re-creating the 
 ### The S3 browser: link actions
 
 In the S3 browser (the explorer UI plugin), every operation is a custom action of the link (`specs/links/connect/actions/`): the explorer creates it on the link (`POST /link/{id}/action`), service-api notifies the agent once the action is `pending` (after any approval configured on `service:action:create`), the image's worker runs it, and the explorer polls the action until it ends.
+
+**Who can use it.** The user's role on the link decides: `service:link:read` lets them list, search, view and download, and `service:link:write` lets them upload and delete. The worker checks it for every action (column *Needs on the link* below), on top of the `service:action:create` that service-api asks to create the action. For more control in some places, such as a person's confirmation before a delete, create an approval action with a checklist for these actions at the NRN where it should apply (see *Gating deletes behind an approval* below). The explorer only works in an organization that installed the UI plugin and set up the S3 browser's worker (see *Routing* below), with the seven action specifications under its link specification (see [How the package is published](#how-the-package-is-published)).
 
 | Action | Parameters | Needs on the link | Result |
 |---|---|---|---|

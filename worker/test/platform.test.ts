@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createPlatform, matchesSpecification } from "../src/platform";
+import { DEFAULT_SPECIFICATIONS, type Platform, createPlatform, matchesSpecification, resolveBucket } from "../src/platform";
 
 describe("platform", () => {
   test("matches specification slugs exactly or by prefix", () => {
@@ -7,6 +7,22 @@ describe("platform", () => {
     expect(matchesSpecification("aws-s3-bucket-agent-k8s", ["aws-s3-bucket"])).toBe(false);
     expect(matchesSpecification("aws-s3-bucket-agent-k8s", ["aws-s3-bucket*"])).toBe(true);
     expect(matchesSpecification(undefined, ["aws-s3-bucket*"])).toBe(false);
+  });
+
+  test("accepts the registered copies and the published global package by default", async () => {
+    expect(matchesSpecification("aws-s3-bucket", DEFAULT_SPECIFICATIONS)).toBe(true);
+    expect(matchesSpecification("aws-s3-bucket-agent-k8s", DEFAULT_SPECIFICATIONS)).toBe(true);
+    expect(matchesSpecification("np-aws-s3-bucket", DEFAULT_SPECIFICATIONS)).toBe(true);
+    expect(matchesSpecification("rds-postgres", DEFAULT_SPECIFICATIONS)).toBe(false);
+    // The global package's specification slug is its package slug, so the plain prefix alone misses it.
+    expect(matchesSpecification("np-aws-s3-bucket", ["aws-s3-bucket*"])).toBe(false);
+
+    const platform = {
+      getService: async (id: string) => ({ id, specification_id: "spec-global", attributes: { bucket_name: "b", bucket_region: "us-east-1" } }),
+      getSpecification: async (id: string) => ({ id, slug: "np-aws-s3-bucket" }),
+    } as unknown as Platform;
+    expect(await resolveBucket(platform, "svc-1", DEFAULT_SPECIFICATIONS)).toMatchObject({ bucket: "b", region: "us-east-1" });
+    await expect(resolveBucket(platform, "svc-1", ["aws-s3-bucket*"])).rejects.toMatchObject({ status: 400, code: "NOT_A_BUCKET" });
   });
 
   test("exchanges the API key once and caches service reads", async () => {

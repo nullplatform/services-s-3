@@ -6,7 +6,7 @@
  */
 import { type BrowserActionHandler, type BrowserOutcome, createBrowserActionHandler } from "../src/browserAction";
 import type { HandlerConfig } from "../src/handler";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
+import { DEFAULT_SPECIFICATIONS, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
 import { SEALED_ACTIONS, isBrowserAction } from "../src/protocol";
 import { type AssumeRole, type AssumeRoleRequest, linkRoleArn, linkRoleName } from "../src/role";
 import type { ObjectStore, StaticCredentials, Target } from "../src/s3";
@@ -270,7 +270,7 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
   const warnings: string[] = [];
   const logs: string[] = [];
   const assumeRole: AssumeRole = async (request) => (assumed.push(request), sts(request));
-  const config: HandlerConfig = { specifications: ["aws-s3-bucket*"], allowWrites, uploadMaxBytes, linkRole, warn: (text) => void warnings.push(text) };
+  const config: HandlerConfig = { specifications: [...DEFAULT_SPECIFICATIONS], allowWrites, uploadMaxBytes, linkRole, warn: (text) => void warnings.push(text) };
   const handler: BrowserActionHandler = createBrowserActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), claimSettleMs: 0, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
 
   /** Stores a `pending` action as the explorer creates it (a fresh reply key for a read) and returns its id. */

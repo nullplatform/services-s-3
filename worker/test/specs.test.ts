@@ -5,7 +5,7 @@ import Ajv from "ajv";
 import { ACTION_FIELDS, BROWSER_ACTIONS, SEALED_ACTIONS } from "../src/protocol";
 import { CLIENT, baseLink, setup } from "./support";
 
-// The action specifications the service publishes (aws-s3-bucket/specs/links/connect/actions) and
+// The action specifications the service declares (aws-s3-bucket/specs/links/connect/actions) and
 // what the worker accepts and writes must agree: the same parameters, and every report the worker
 // makes (merged, as service-api merges them) valid against the results schema.
 

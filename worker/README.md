@@ -221,7 +221,7 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 | `S3_BROWSER_LINK_ROLE_PARTITION` | partition of those role ARNs, default `aws` (e.g. `aws-cn`, `aws-us-gov`) |
 | `AWS_REGION` | not a bucket's region: that comes only from its service. `AWS_USE_DUALSTACK_ENDPOINT`, `AWS_USE_FIPS_ENDPOINT` and `AWS_ENDPOINT_URL[_S3]` are ignored for S3 too: every form and link is signed for `<bucket>.s3.<region>.amazonaws.com`, the one address the dashboard and the explorer accept |
 | `S3_BROWSER_ALLOW_IMDS` | `1` lets STS's source credential chain query EC2 instance metadata (off by default: a container without a route to it hangs); never changes bash's environment |
-| `S3_BROWSER_SPECIFICATIONS` | service specifications a link's service may be, comma list, trailing `*` = prefix; default `aws-s3-bucket*` |
+| `S3_BROWSER_SPECIFICATIONS` | service specifications a link's service may be, comma list, trailing `*` = prefix; default `aws-s3-bucket*,np-aws-s3-bucket*` (the copies an organization registered from this repository, and the published global package, whose specification slug is `np-aws-s3-bucket`) |
 | `S3_BROWSER_ALLOW_WRITES` | `1` enables `presign-upload`, `delete-object` and `delete-folder` |
 | `S3_BROWSER_DOWNLOAD_TTL_SECONDS` | presigned download lifetime, default 300, at most 604800 (one week); capped at the role session |
 | `S3_BROWSER_VIEW_TTL_SECONDS` | lifetime of a `presign-download` with `disposition: inline`, default 60, at most 604800; capped the same way |
