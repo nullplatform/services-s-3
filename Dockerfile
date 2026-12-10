@@ -23,7 +23,7 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then t=bun-linux-arm64-musl; else t=bun-linu
 # links, the app user (10001) with a writable HOME, NP_AGENT_PLUGIN=np-agent-v1 and
 # ENTRYPOINT ["worker"]. Only its `worker` binary (the bridge) is replaced, by ours, which keeps
 # the bridge's behaviour for every command that is not one of the S3 browser's link actions.
-FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7
+FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.9
 
 # Tooling the S3 workflows call (the bridge base stays minimal on purpose):
 # aws + gomplate from apk. bash, jq, np, base64 and curl ship in the base.
