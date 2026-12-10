@@ -58,7 +58,7 @@ Exposed in the nullplatform UI when creating/updating the service:
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `access_level` | enum | `read-write` | `read`, `write`, `read-write` |
-| `path_prefix` | string | `""` | Scope IAM permissions to a key prefix, read as a folder: `team-a` covers `team-a/` and below, never `team-a-secrets/` (empty = full bucket) |
+| `path_prefix` | string | `""` | Scope IAM permissions to a key prefix, read as a folder: `team-a` covers `team-a/` and below, not `team-ab/` (empty = full bucket) |
 
 ## Service Attributes (post-create, exported as env vars)
 

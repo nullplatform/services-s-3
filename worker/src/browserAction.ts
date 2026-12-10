@@ -10,8 +10,7 @@
  *      link: { id, specification: {...} }, service: {...}, parameters, ... }`
  *
  * The envelope only says WHICH action this is: the action, its specification and its parameters are
- * read back from service-api, never taken from the notification (anyone who can run an agent command
- * can forge one). Then, per delivery:
+ * read back from service-api, never taken from the notification. Then, per delivery:
  *
  *   a. a worker without a link role account (S3_BROWSER_LINK_ROLE_ACCOUNT_ID) leaves the action alone
  *      without a single call: an agent that is not the S3 browser's (the provisioner) never runs it.

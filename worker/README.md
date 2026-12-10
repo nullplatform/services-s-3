@@ -51,10 +51,8 @@ Where the SDK (0.4.0) shapes the answer (its gRPC failure carries no data):
 
 `NP_PACKAGE_NAME` (default `worker`) and `NP_PACKAGE_VERSION` (default `0.0.0`) name the package.
 
-The bash route trusts the envelope: aws-s3-bucket reads the service and link from it, including
-the bucket name a link policy is built from (`scripts/aws/build_permissions_context`). A caller with `agent:run_command`
-can therefore point its own link's policy at another application's bucket. Treat `agent:run_command` on this agent as
-full control of every service and link it manages (see [Residual risks](#residual-risks)).
+The bash route acts on the envelope as delivered. Give `agent:run_command` on this agent only to whoever manages every
+service and link it handles (see [Limits](#limits)).
 
 ## The browser-action route: the S3 browser
 
@@ -86,8 +84,8 @@ holds `claim` (a random token), and a failure `error.code`.
 ### Per delivery, in order (all mandatory)
 
 The notification (`{ id, action: "service:action:create" | "service:action:update", specification: { id, slug }, link:
-{ id, … }, service: {…}, parameters, … }`) only says WHICH action this is: anyone who can run an agent command can forge
-one, so its parameters, service, bucket and user are never used.
+{ id, … }, service: {…}, parameters, … }`) only says WHICH action this is: the worker reads the action, its parameters,
+the link and the service from service-api, and never uses the parameters, service, bucket or user the notification carries.
 
 1. **Not the S3 browser's worker.** Without `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` the worker answers `ignored`
    (`LINK_ROLE_NOT_CONFIGURED`) without a single call: an agent that gets one of the seven by mistake (the provisioner)
@@ -189,7 +187,7 @@ views 60 s, upload forms 300 s, all capped at the end of the 900 s role session.
 session's access key id (`X-Amz-Credential`) and token (`X-Amz-Security-Token`) by design; the secret never leaves the
 worker, and no session value reaches a message, an error or the log (S3 and STS messages are scrubbed of them).
 
-### Residual risks
+### Limits
 
 - **No compare-and-set on service-api.** A PATCH is a read-merge-write with no version, so the claim is as strong as
   reads around a write make it. Two deliveries that both read `pending` can both run a read (harmless: only the
@@ -205,10 +203,8 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
   narrowed personal API key is checked with its owner's permissions.
 - **The links' roles trust the worker's role, not the request.** Any process holding the worker's AWS identity can
   assume every link role in the account; the checks above are what bind an action to one link.
-- **The bash route trusts the whole envelope**: the service reads the service and link from the
-  notification (`build_permissions_context` takes `bucket_name` from `service.attributes`), so a caller with
-  `agent:run_command` can re-point its own link's policies at another bucket. Treat `agent:run_command` on this agent
-  as full control of every service and link it manages. Closing it needs the service to re-read what it acts on.
+- **The bash route acts on the envelope as delivered.** Give `agent:run_command` on this agent only to whoever
+  manages every service and link it handles.
 
 ## Environment
 

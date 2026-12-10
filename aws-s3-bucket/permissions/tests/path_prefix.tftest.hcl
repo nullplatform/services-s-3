@@ -1,5 +1,5 @@
-# path_prefix is a folder: the policy covers exactly `<prefix>/` and what is under it, or the whole
-# bucket when empty, never a sibling that only starts with the same text (`team-a-secrets/`).
+# path_prefix is a folder: the policy covers exactly `<prefix>/` and what is under it (`team-a`
+# covers `team-a/`, not `team-ab/`), or the whole bucket when empty.
 # The provider is mocked: nothing reaches AWS. Run with `tofu init -backend=false && tofu test`.
 
 mock_provider "aws" {
@@ -35,7 +35,7 @@ run "a_prefix_without_slash_is_a_folder" {
   }
   assert {
     condition     = local.object_resource_arn == "arn:aws:s3:::the-bucket/team-a/*"
-    error_message = "objects must be scoped to team-a/*, not team-a* (which reaches team-a-secrets/)"
+    error_message = "objects must be scoped to team-a/*"
   }
   assert {
     condition     = local.list_prefixes == tolist(["team-a/*", "team-a/"])

@@ -12,7 +12,7 @@ import { type AssumeRole, type AssumeRoleRequest, linkRoleArn, linkRoleName } fr
 import type { ObjectStore, StaticCredentials, Target } from "../src/s3";
 import { type Sealed, type SealedPayload, createReplyKey, openSealed } from "../src/seal";
 
-// Distinctive values: any appearance of these in an output is a leak.
+// Distinctive values: none of these may appear in an output.
 export const KEY_ID = "AKIALINKKEYID0000001";
 export const SECRET = "linkSecret/Example+Value0000000000000001";
 /** A role session's credentials, as STS would return them. */

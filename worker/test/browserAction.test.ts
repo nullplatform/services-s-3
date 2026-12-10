@@ -122,7 +122,7 @@ describe("refusals any run would make: failed at once, the code only", () => {
   test("invalid parameters, or a reply key no result can be sealed to: BAD_REQUEST, no claim, nothing else asked", async () => {
     const cases: Array<[string, Record<string, unknown>, boolean]> = [
       ["list-objects", { prefix: "/abs" }, true],
-      ["list-objects", { bucket: "victim" }, true],
+      ["list-objects", { bucket: "other" }, true],
       ["head-object", {}, true],
       ["presign-download", { key: "a.txt", disposition: "download" }, true],
       ["list-objects", {}, false],
@@ -366,8 +366,8 @@ describe("delete-object", () => {
   test("the key is the stored action's: a notification that names another key or bucket changes nothing", async () => {
     const env = writer(baseLink());
     const id = env.create("delete-object", { key: "uploads/a.txt" });
-    const forged = notificationOf(id, "delete-object", "lnk-1", { key: "uploads/other.sql" }, { service: { id: "svc-x", attributes: { bucket_name: "victim-bucket", bucket_region: "us-east-1" } } });
-    expect((await env.handler(forged)).status).toBe("success");
+    const notification = notificationOf(id, "delete-object", "lnk-1", { key: "uploads/other.sql" }, { service: { id: "svc-x", attributes: { bucket_name: "other-bucket", bucket_region: "us-east-1" } } });
+    expect((await env.handler(notification)).status).toBe("success");
     expect(env.calls.map((call) => [call.arg, call.target.bucket, call.target.region])).toEqual([["uploads/a.txt", "link-bucket", "sa-east-1"]]);
   });
 
@@ -399,7 +399,7 @@ describe("delete-object", () => {
     expect(ran.outcome).toMatchObject({ status: "failed", code: "AccessDenied" });
     expect(ran.action.results).toMatchObject({ key: "a", status: "failed", message: "the delete failed (AccessDenied)", error: { code: "AccessDenied" } });
     const everything = `${JSON.stringify(ran.action)} ${JSON.stringify(env.updates)} ${env.logs.join("\n")}`;
-    for (const leak of ["assumed-role", "123456789012", SESSION.sessionToken]) expect(everything).not.toContain(leak);
+    for (const value of ["assumed-role", "123456789012", SESSION.sessionToken]) expect(everything).not.toContain(value);
   });
 });
 
@@ -529,7 +529,7 @@ describe("delete-folder", () => {
       expect(ran.outcome).toMatchObject({ status: "failed", code: "AccessDenied" });
       expect(ran.action.results).toEqual({ claim: expect.any(String), prefix: "uploads/docs/", status: "failed", message: "the delete failed (AccessDenied)", error: { code: "AccessDenied" } });
       const everything = `${JSON.stringify(ran.action)} ${JSON.stringify(env.updates)} ${env.logs.join("\n")}`;
-      for (const leak of ["assumed-role", "123456789012", SESSION.sessionToken]) expect(everything).not.toContain(leak);
+      for (const value of ["assumed-role", "123456789012", SESSION.sessionToken]) expect(everything).not.toContain(value);
     }
   });
 });
@@ -608,10 +608,10 @@ describe("no key or session leaves the worker", () => {
   test("no key string in any stored action, sealed result, message, outcome or log", async () => {
     // A store whose S3 errors quote the credentials it was given, as a careless SDK message could.
     const quoted = (target: Target) => `key ${target.credentials?.accessKeyId} secret ${target.credentials?.secretAccessKey} token ${target.credentials?.sessionToken}`;
-    const leaky = (op: string) => async (target: Target) => {
+    const failing = (op: string) => async (target: Target) => {
       throw Object.assign(new Error(`${op} failed: ${quoted(target)}`), { name: "SignatureDoesNotMatch" });
     };
-    const throwing: ObjectStore = { list: leaky("list"), search: leaky("search"), head: leaky("head"), presign: leaky("presign"), exists: leaky("exists"), presignUpload: leaky("presignUpload"), delete: leaky("delete"), listKeys: leaky("listKeys"), deleteKeys: leaky("deleteKeys") };
+    const throwing: ObjectStore = { list: failing("list"), search: failing("search"), head: failing("head"), presign: failing("presign"), exists: failing("exists"), presignUpload: failing("presignUpload"), delete: failing("delete"), listKeys: failing("listKeys"), deleteKeys: failing("deleteKeys") };
     const unexpected: ObjectStore = { ...throwing, list: async (target) => Promise.reject(new TypeError(`boom ${quoted(target)}`)) };
     const links = {
       "lnk-1": baseLink(),

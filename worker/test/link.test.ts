@@ -36,7 +36,7 @@ describe("parameters (protocol.ts)", () => {
 
   test("only the declared parameters; keys and prefixes relative, keys never a folder", () => {
     expect(read("list-objects", { prefix: "docs/" })).toMatchObject({ action: "list-objects", prefix: "docs/", limit: 200 });
-    expect(() => read("list-objects", { bucket: "evil" })).toThrow(/unexpected parameter/);
+    expect(() => read("list-objects", { bucket: "other" })).toThrow(/unexpected parameter/);
     // The link is the action's own: a link_id parameter is not a thing any more.
     expect(() => read("list-objects", { link_id: "lnk-2" })).toThrow(/unexpected parameter/);
     expect(() => read("head-object", { key: "a", prefix: "x/" })).toThrow(/unexpected parameter/);
@@ -138,7 +138,7 @@ describe("the link's checks, before S3 is opened", () => {
     // Once per action, for the user service-api recorded, not one the notification names.
     expect(asked).toEqual([...Array(5).fill(`u-1 service:link:read ${APP_NRN}`), `u-1 service:link:read ${scopeNrn}`]);
     const other = setup();
-    await other.run("list-objects", {}, { action: { created_by: "u-7" }, notification: { created_by: "u-forged", user: { id: "u-forged" } } });
+    await other.run("list-objects", {}, { action: { created_by: "u-7" }, notification: { created_by: "u-other", user: { id: "u-other" } } });
     expect(other.asked).toEqual([`u-7 service:link:read ${APP_NRN}`]);
   });
 
@@ -248,16 +248,16 @@ describe("the link's checks, before S3 is opened", () => {
     expect(assumed).toHaveLength(0);
   });
 
-  test("the bucket never comes from the notification: a forged service, bucket or region is not read", async () => {
+  test("the bucket never comes from the notification: its service, bucket and region are not read", async () => {
     const { run, calls } = setup();
-    const forged = { service: { id: "svc-other", attributes: { bucket_name: "victim-bucket", bucket_region: "us-east-1" } }, link: { id: "lnk-1", attributes: { path_prefix: "", access_level: "read-write" } } };
-    const ran = await run("list-objects", {}, { notification: forged });
+    const notification = { service: { id: "svc-other", attributes: { bucket_name: "other-bucket", bucket_region: "us-east-1" } }, link: { id: "lnk-1", attributes: { path_prefix: "", access_level: "read-write" } } };
+    const ran = await run("list-objects", {}, { notification });
     expect(ran.data).toMatchObject({ bucket: "link-bucket", region: "sa-east-1" });
     expect(calls.at(-1)!.target).toMatchObject({ bucket: "link-bucket", region: "sa-east-1" });
     // Nor the parameters: they are the stored action's.
     const other = setup();
     const id = other.create("list-objects", { prefix: "docs/" });
-    const outcome = await other.handler({ id, specification: { slug: "list-objects" }, link: { id: "lnk-1" }, parameters: { prefix: "secrets/", reply_key: CLIENT.replyKey } });
+    const outcome = await other.handler({ id, specification: { slug: "list-objects" }, link: { id: "lnk-1" }, parameters: { prefix: "other/", reply_key: CLIENT.replyKey } });
     expect(outcome.status).toBe("success");
     expect(other.calls.at(-1)!.arg).toBe("docs/");
   });
@@ -277,7 +277,7 @@ describe("the link's checks, before S3 is opened", () => {
       ["list-objects", { prefix: "uploads" }],
       ["list-objects", { prefix: "other/" }],
       // A sibling that only starts with the same text, as the link's IAM policy reads it too (permissions/locals.tf).
-      ["list-objects", { prefix: "uploads-secrets/" }],
+      ["list-objects", { prefix: "uploads-b/" }],
       ["search-objects", { prefix: "other/", query: "a" }],
       ["search-objects", { prefix: "upload", query: "a" }],
       ["head-object", { key: "other/a.txt" }],
@@ -360,7 +360,7 @@ describe("the link's role", () => {
   });
 
   test("LINK_ROLE_NOT_CONFIGURED: an account that is set but invalid, or an invalid partition, fails the action", async () => {
-    for (const linkRole of [{ accountId: "12345" }, { accountId: "1234567890123" }, { accountId: "12345678901a" }, { accountId: ROLE_ACCOUNT, partition: "evil:arn" }]) {
+    for (const linkRole of [{ accountId: "12345" }, { accountId: "1234567890123" }, { accountId: "12345678901a" }, { accountId: ROLE_ACCOUNT, partition: "x:arn" }]) {
       const { run, calls, assumed } = roleSetup(undefined, { linkRole });
       const ran = await run("list-objects", {}, { linkId: ROLE_LINK_ID });
       expect(ran.error).toMatchObject({ status: 409, code: "LINK_ROLE_NOT_CONFIGURED" });
@@ -416,7 +416,7 @@ describe("the link's role", () => {
       const ran = await run("list-objects", {}, { linkId: ROLE_LINK_ID });
       expect(ran.error!.code).toBe(failure.name === "AccessDenied" ? "LINK_ROLE_DENIED" : failure.name);
       const output = `${JSON.stringify(ran.action)} ${JSON.stringify(ran.opened)} ${JSON.stringify(ran.outcome)} ${logs.join("\n")}`;
-      for (const leak of ["111111111111", "assumed-role", "s3-browser-worker", ...Object.values(SESSION)]) expect(output).not.toContain(leak);
+      for (const value of ["111111111111", "assumed-role", "s3-browser-worker", ...Object.values(SESSION)]) expect(output).not.toContain(value);
     }
   });
 

@@ -3,7 +3,7 @@ import { CommandError } from "../src/protocol";
 import { SEALED_MAX_BYTES, type SealedPayload, checkReplyKey, createReplyKey, openSealed, seal } from "../src/seal";
 
 // Sealed results v1, the vector every implementation (the explorers, the query browser's worker and
-// this worker) must reproduce byte for byte: generated with node:crypto (design §4).
+// this worker) must reproduce byte for byte: built with node:crypto.
 const VECTOR = {
   clientPrivateKey: Buffer.alloc(32, 0x11),
   workerPrivateKey: Buffer.alloc(32, 0x22),

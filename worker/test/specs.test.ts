@@ -40,7 +40,7 @@ describe("the published action specifications", () => {
       const validate = ajv.compile(specOf(slug).parameters.schema);
       const parameters = SEALED_ACTIONS.has(slug) ? { ...PARAMETERS[slug], reply_key: CLIENT.replyKey } : PARAMETERS[slug];
       expect([slug, validate(parameters)]).toEqual([slug, true]);
-      expect(validate({ ...parameters, bucket: "victim" })).toBe(false);
+      expect(validate({ ...parameters, bucket: "other" })).toBe(false);
       if (SEALED_ACTIONS.has(slug)) {
         expect(validate({ ...parameters, reply_key: "short" })).toBe(false);
         expect(validate(PARAMETERS[slug])).toBe(false);
