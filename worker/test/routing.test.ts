@@ -70,16 +70,16 @@ describe("routing: the S3 browser's link actions", () => {
   });
 });
 
-describe("routing: everything else runs bash as worker-bridge did", () => {
+describe("routing: everything else runs bash as worker-bridge does", () => {
   const documents: Array<[string, unknown]> = [
     ["a service action", { notification: { action: "service:action:create", slug: "create-s3-bucket", type: "create", service: { id: "svc-1", specification: { slug: "aws-s3-bucket" } }, parameters: { versioning: true } } }],
     ["a link action", { notification: { action: "link:action:create", slug: "create-s3-bucket-link", type: "create", service: { id: "svc-1" }, link: { id: "lnk-1", attributes: { access_level: "read" } } } }],
     ["a custom link action of another slug", linkAction("rotate-key")],
     ["an action whose own slug, not its specification's, is a browser one", { notification: { action: "service:action:create", slug: "list-objects", specification: { slug: "connect" } } }],
-    // The S3 browser's old catalog executions are nobody's now: bash gets them, as any unknown command.
-    ["an old catalog execution of s3_browser", { notification: { id: "exec-1", action: "catalog:action:create", slug: "list-objects", input: { link_id: "lnk-1" }, specification: { slug: "s3_browser" } } }],
-    ["the old direct command (agent identity)", { action: "list-objects", service_id: "svc-1", prefix: "" }],
-    ["the old nested command", { notification: { package: { slug: "s3-browser" } }, command: { action: "list-objects", service_id: "svc-1" } }],
+    // A catalog action is not a link action: bash gets it, as any unknown command.
+    ["a catalog action of s3_browser", { notification: { id: "exec-1", action: "catalog:action:create", slug: "list-objects", input: { link_id: "lnk-1" }, specification: { slug: "s3_browser" } } }],
+    ["a bare command with a service_id", { action: "list-objects", service_id: "svc-1", prefix: "" }],
+    ["a nested command", { notification: { package: { slug: "s3-browser" } }, command: { action: "list-objects", service_id: "svc-1" } }],
     ["an unknown command", { notification: { action: "telemetry:metric:list", whatever: [1, 2.5, "x", null] } }],
   ];
 
@@ -119,7 +119,7 @@ describe("describe", () => {
   test("the package, its agent channel's selector and sources, and the bridge's command types", () => {
     const { worker } = setup();
     const manifest = worker.manifest();
-    // worker-bridge's manifest was { name, version, command_types, agent: { selector, sources } }.
+    // worker-bridge's manifest is { name, version, command_types, agent: { selector, sources } }.
     expect(manifest).toMatchObject({ name: "aws-s3-bucket", slug: "aws-s3-bucket", version: "1.2.3", command_types: ["scope", "service", "action"], agent: { selector: { package: "aws-s3-bucket" }, sources: ["service", "telemetry"] } });
     // As the bridge's, it registers no channel of its own: the service's tofu module manages it.
     expect(manifest.components).toEqual([]);

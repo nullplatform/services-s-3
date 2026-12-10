@@ -6,6 +6,7 @@ import { isBrowserActionPayload } from "../src/browserAction";
 import { BROWSER_ACTIONS } from "../src/protocol";
 import { createWorker } from "../src/plugin";
 import { createS3, type ObjectStore, type Target } from "../src/s3";
+import { createReplyKey } from "../src/seal";
 import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, notificationOf, recordingStore, roleLink, setup } from "./support";
 
 // The link-action lifecycle of the S3 browser (browserAction.ts): which deliveries it leaves alone,
@@ -270,7 +271,7 @@ describe("the claim, the run and the report", () => {
   });
 });
 
-describe("delete-object (ported from tests/delete_object_test.sh)", () => {
+describe("delete-object", () => {
   const writer = (link = baseLink({ attributes: { access_level: "read-write", path_prefix: "uploads" } }), options: Parameters<typeof setup>[1] = {}) => setup({ "lnk-1": link }, { allowWrites: true, ...options });
 
   test("end to end: a settled claim, the write permission, the link's role, one S3 delete, the result in clear", async () => {
@@ -530,6 +531,55 @@ describe("delete-folder", () => {
       const everything = `${JSON.stringify(ran.action)} ${JSON.stringify(env.updates)} ${env.logs.join("\n")}`;
       for (const leak of ["assumed-role", "123456789012", SESSION.sessionToken]) expect(everything).not.toContain(leak);
     }
+  });
+});
+
+describe("any action at most once", () => {
+  const DELETES = { "delete-object": { key: "uploads/a.txt" }, "delete-folder": { prefix: "uploads/docs/" } } as const;
+  const EXISTING = ["uploads/a.txt", "uploads/docs/b.txt"];
+  const writer = (options: Parameters<typeof setup>[1] = {}) => setup({ "lnk-1": baseLink({ attributes: { access_level: "read-write", path_prefix: "uploads" } }) }, { allowWrites: true, existing: EXISTING, ...options });
+
+  test("a delete that ran, set back to pending (its claim nulled or not): left alone with ACTION_ALREADY_RUN, as it is, deleted once", async () => {
+    for (const [slug, parameters] of Object.entries(DELETES)) {
+      for (const rearm of [{}, { claim: null }]) {
+        const env = writer();
+        const ran = await env.run(slug, parameters);
+        expect(ran.outcome.status).toBe("success");
+        const deletes = env.calls.length;
+        const stored = env.actions.get(ran.id)!;
+        const rearmed = { ...stored, status: "pending", results: { ...stored.results, ...rearm } };
+        env.actions.set(ran.id, rearmed);
+        expect(await env.handler(notificationOf(ran.id, slug, "lnk-1", parameters))).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+        expect(env.actions.get(ran.id)).toEqual(rearmed);
+        expect(env.calls.length).toBe(deletes);
+      }
+    }
+  });
+
+  test("a read that ran, set back to pending with another reply key: left alone, nothing sealed to the new key", async () => {
+    const env = setup(undefined, { allowWrites: true });
+    const ran = await env.run("list-objects", { prefix: "docs/" });
+    expect(ran.outcome.status).toBe("success");
+    const stored = env.actions.get(ran.id)!;
+    const sealed = stored.results!.sealed;
+    const other = createReplyKey(Buffer.alloc(32, 0x22)).replyKey;
+    env.actions.set(ran.id, { ...stored, status: "pending", parameters: { ...stored.parameters, reply_key: other } });
+    expect(await env.handler(notificationOf(ran.id, "list-objects", "lnk-1", {}))).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+    expect(env.actions.get(ran.id)!.status).toBe("pending");
+    expect(env.actions.get(ran.id)!.results!.sealed).toEqual(sealed);
+    expect(env.asked).toHaveLength(1);
+    expect(env.calls.filter((call) => call.op === "list")).toHaveLength(1);
+  });
+
+  test("a refused action, set back to pending with fixed parameters: left alone as it is, never run", async () => {
+    const env = writer();
+    const ran = await env.run("delete-object", { key: "" });
+    expect(ran.outcome).toMatchObject({ status: "failed", code: "BAD_REQUEST" });
+    const rearmed = { ...env.actions.get(ran.id)!, status: "pending", parameters: { key: "uploads/a.txt" } };
+    env.actions.set(ran.id, rearmed);
+    expect(await env.handler(notificationOf(ran.id, "delete-object", "lnk-1", { key: "uploads/a.txt" }))).toMatchObject({ status: "ignored", code: "ACTION_ALREADY_RUN" });
+    expect(env.actions.get(ran.id)).toEqual(rearmed);
+    expect(env.calls).toEqual([]);
   });
 });
 

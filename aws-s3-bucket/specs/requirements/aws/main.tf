@@ -73,12 +73,13 @@ resource "aws_iam_policy" "nullplatform_s3" {
 # --- IAM management (per-link IAM users + access keys, per-link IAM roles) ----
 # Link users and roles are named np-s3-<16 hex chars of the link id>; both
 # statements match exactly that shape (16 '?'), not every np-s3-* name, so roles
-# or users an operator named np-s3-... stay out of reach. A permissions boundary
-# can be set when a link principal is created (IAM authorizes that like a
-# Put*PermissionsBoundary, so Put* is not denied; it is not allowed either) and
-# never removed (the explicit Deny). A mandatory boundary (CreateRole/CreateUser/
-# PutRolePolicy/PutUserPolicy conditioned on iam:PermissionsBoundary) needs a
-# boundary policy to exist first; that is tracked separately.
+# or users an operator named np-s3-... stay out of reach. With
+# link_permissions_boundary_arn set, LinkBoundary also allows
+# iam:Put{User,Role}PermissionsBoundary on those names, only with
+# iam:PermissionsBoundary equal to that ARN: the pair AWS's delegation example
+# grants next to Create* for creating principals with a boundary, so setting
+# the boundary never depends on Create* alone, and no other boundary can be put
+# in its place. No boundary is ever removed (NoLinkBoundaryRemoval).
 resource "aws_iam_policy" "nullplatform_s3_iam" {
   count = local.iam_create ? 1 : 0
 
@@ -88,7 +89,7 @@ resource "aws_iam_policy" "nullplatform_s3_iam" {
 
   policy = jsonencode({
     "Version" : "2012-10-17",
-    "Statement" : [
+    "Statement" : concat([
       {
         "Effect" : "Allow",
         "Action" : [
@@ -146,7 +147,23 @@ resource "aws_iam_policy" "nullplatform_s3_iam" {
           "arn:aws:iam::*:user/np-s3-*"
         ]
       }
-    ]
+      ], var.link_permissions_boundary_arn == "" ? [] : [
+      {
+        "Sid" : "LinkBoundary",
+        "Effect" : "Allow",
+        "Action" : [
+          "iam:PutUserPermissionsBoundary",
+          "iam:PutRolePermissionsBoundary"
+        ],
+        "Resource" : [
+          "arn:aws:iam::*:user/np-s3-????????????????",
+          "arn:aws:iam::*:role/np-s3-????????????????"
+        ],
+        "Condition" : {
+          "StringEquals" : { "iam:PermissionsBoundary" : var.link_permissions_boundary_arn }
+        }
+      }
+    ])
   })
 }
 

@@ -18,12 +18,13 @@
  *   b. an action id is taken in this process before the first await.
  *   c. verify, from service-api only: the action is `pending` (`pending_create` = an approval holds
  *      it) and of this link; its specification is the link specification's own action of one of the
- *      seven slugs; the link is active (or updating); the parameters follow the action's rules
- *      (protocol.ts) and the reads carry a usable `reply_key`; the action names its creator.
- *      Anything else is left alone (`ignored`), except refusals any run would make the same way
- *      (BAD_REQUEST, LINK_ACCESS_DENIED for no creator), which fail the action with their code only.
+ *      seven slugs; the link is active (or updating); the action has no results yet (it never ran:
+ *      ACTION_ALREADY_RUN, left as it is); the parameters follow the action's rules (protocol.ts) and
+ *      the reads carry a usable `reply_key`; the action names its creator. Anything else is left
+ *      alone (`ignored`), except refusals any run would make the same way (BAD_REQUEST,
+ *      LINK_ACCESS_DENIED for no creator), which fail the action with their code only.
  *   d. claim: PATCH `in_progress` with a random claim token. The deletes also let the claim
- *      settle and read it back, as run-statement does (a duplicate delete is not harmless); a
+ *      settle and read it back (a duplicate delete is not harmless); a
  *      duplicate read is, so the reads skip that.
  *   e. `/authz`: the creator holds LINK_PERMISSION[slug] at the link's NRN (service-api lets anyone
  *      with `service:action:create` on the link create the action).
@@ -145,8 +146,8 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
 
   /**
    * The action as service-api has it: `pending`, of this link, of one of the S3 browser's action
-   * specifications of the link's own specification, on a link that is open, with valid parameters
-   * (and a usable reply key for a read) and a creator.
+   * specifications of the link's own specification, on a link that is open, never run, with valid
+   * parameters (and a usable reply key for a read) and a creator.
    */
   async function verify(linkId: string, actionId: string): Promise<Verified> {
     const action: LinkAction = await platform.getLinkAction(linkId, actionId);
@@ -160,6 +161,9 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
     const slug = await actionSlugOf(link.specification_id, action.specification_id);
     if (!isBrowserAction(slug)) throw new CommandError(`action ${actionId} is not one of the link's S3 browser actions`, 403, "NOT_A_BROWSER_ACTION");
     checkOpen(link, linkId);
+    // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
+    // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.
+    if (record(action.results) && Object.keys(action.results!).length > 0) throw new CommandError(`action ${actionId} already ran`, 409, "ACTION_ALREADY_RUN");
     const command = parseParameters(slug, action.parameters);
     // A key no result can be sealed to is refused now, not after S3 did the work.
     if (SEALED_ACTIONS.has(slug)) checkReplyKey(command.reply_key!);
@@ -169,8 +173,8 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
   }
 
   /**
-   * A delete's claim, as run-statement's (statement.ts claim()): read `pending` right before the
-   * PATCH, then, once it settled, read back: only the run whose token is stored runs. service-api has
+   * A delete's claim: read `pending` right before the PATCH, then, once it settled, read back: only
+   * the run whose token is stored runs. service-api has
    * no conditional update, so two runs that both read `pending` before either PATCH lands, one of them
    * reading its own token back before the other's PATCH lands, can still both run; closing that needs
    * a compare-and-set on service-api. A second delete of the same key or folder is what that window

@@ -1,14 +1,13 @@
 /**
  * The bash fallback: everything that is not one of the S3 browser's actions (service and link actions of the
  * aws-s3-bucket service, and any other command) runs the service's bash entrypoint exactly as
- * worker-bridge v2.0.7 (nullplatform/worker-bridge src/index.ts) did, the image's entrypoint
- * before this worker:
+ * worker-bridge v2.0.7 (nullplatform/worker-bridge src/index.ts) does:
  *
  *   bash $NP_SCOPE_ENTRYPOINT --service-path=$NP_SERVICE_PATH [--overrides-path=<each of NP_OVERRIDES_PATH>]
  *
  * with the worker's environment plus NP_ACTION_CONTEXT = the delivered document, no timeout, and
  * the answer `{ exitCode, stdout, stderr }`: success when bash exits 0. Both streams are mirrored
- * to the worker's own stdout and stderr, as the bridge did.
+ * to the worker's own stdout and stderr, as the bridge does.
  *
  * What the SDK (0.4.0) changes on the wire, and only on a failure: its gRPC result carries no
  * data and exit code 1, so the streams are logged instead (stdout at info, stderr at warn), which
@@ -29,7 +28,7 @@ export interface BridgeConfig {
   env: Record<string, string | undefined>;
 }
 
-/** What one run of the entrypoint produced: the bridge's answer, as it was. */
+/** What one run of the entrypoint produced: the bridge's answer. */
 export interface EntrypointRun {
   exitCode: number;
   stdout: string;
@@ -39,7 +38,7 @@ export interface EntrypointRun {
 /** Runs the entrypoint with `argv` and `env`; Bun's spawn unless a test gives another. */
 export type Spawn = (argv: string[], env: Record<string, string | undefined>) => Promise<EntrypointRun>;
 
-/** The failure code a non-zero exit fails with (the bridge sent none). */
+/** The failure code a non-zero exit fails with (the bridge sends none). */
 export const ENTRYPOINT_FAILED = "ENTRYPOINT_FAILED";
 
 const list = (value: string | undefined): string[] =>
@@ -63,7 +62,7 @@ export function entrypointArgv({ entrypoint, servicePath, overridesPaths }: Brid
   return ["bash", entrypoint, `--service-path=${servicePath}`, ...overridesPaths.map((path) => `--overrides-path=${path}`)];
 }
 
-/** The error text worker-bridge failed with: the end of stderr, else of stdout, else the exit code. */
+/** The error text worker-bridge fails with: the end of stderr, else of stdout, else the exit code. */
 export function failureMessage({ exitCode, stdout, stderr }: EntrypointRun): string {
   return (stderr || stdout || `entrypoint exited ${exitCode}`).slice(-4000);
 }
@@ -87,7 +86,7 @@ const processMirror: Mirror = {
 
 /**
  * Runs the entrypoint for `document` (the text NP_ACTION_CONTEXT carries) and answers as the bridge
- * did: `{ exitCode, stdout, stderr }` on exit 0, a failure with the bridge's error text otherwise.
+ * does: `{ exitCode, stdout, stderr }` on exit 0, a failure with the bridge's error text otherwise.
  */
 export async function runEntrypoint(document: string, context: Pick<Context, "log">, config: BridgeConfig, spawn: Spawn = bunSpawn, mirror: Mirror = processMirror): Promise<EntrypointRun> {
   const run = await spawn(entrypointArgv(config), { ...config.env, NP_ACTION_CONTEXT: document });

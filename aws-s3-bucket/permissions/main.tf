@@ -19,8 +19,8 @@ resource "aws_iam_user" "link" {
 # ---------------------------------------------------------------------------
 # Access key: not managed here. scripts/aws/link_access_key creates it with
 # the AWS CLI and writes its secret only to the link, so the tfstate never
-# holds it. Links created before this change keep their key: the block below
-# forgets it from the state without deleting it in AWS.
+# holds it. A state that still holds aws_iam_access_key.link keeps the key: the
+# block below forgets it from the state without deleting it in AWS.
 # ---------------------------------------------------------------------------
 
 removed {

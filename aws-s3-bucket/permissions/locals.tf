@@ -20,8 +20,8 @@ locals {
   object_actions = local.object_actions_by_level[var.access_level]
 
   # The prefix is a folder: `team-a` reads as `team-a/`, so its policy never reaches a sibling such
-  # as `team-a-secrets/`. Empty is the whole bucket. The S3 browser worker (normalisePathPrefix) and
-  # scripts/aws/delete_object read it the same way. Every use below goes through this local.
+  # as `team-a-secrets/`. Empty is the whole bucket. The S3 browser worker (worker/src/handler.ts,
+  # normalisePathPrefix) reads it the same way. Every use below goes through this local.
   path_prefix = var.path_prefix == "" || endswith(var.path_prefix, "/") ? var.path_prefix : "${var.path_prefix}/"
 
   # If path_prefix is set, scope object-level permissions to that folder.

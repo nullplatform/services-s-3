@@ -1,6 +1,6 @@
 # AWS S3 Service
 
-Nullplatform **dependency service** that provisions and manages an Amazon S3 bucket on AWS. Each application link creates a dedicated IAM user + access key with scoped S3 permissions, so apps authenticate with standard AWS credentials (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`). While the installation configures the S3 browser worker's role as trusted (`link_role_trusted_principals`), every link also has an IAM role with the same permissions that only that role can assume; the browser reaches the bucket only through it, never with the application's key. The S3 browser itself is seven custom actions of the link (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`, `delete-object`, `delete-folder`) that the image's worker runs through that role; it does not use the nullplatform catalog.
+Nullplatform **dependency service** that provisions and manages an Amazon S3 bucket on AWS. Each application link creates a dedicated IAM user + access key with scoped S3 permissions, so apps authenticate with standard AWS credentials (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`). While the installation configures the S3 browser worker's role as trusted (`link_role_trusted_principals`), every link also has an IAM role with the same permissions that only that role can assume; the browser reaches the bucket only through it, never with the application's key. The S3 browser itself is seven custom actions of the link (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`, `delete-object`, `delete-folder`) that the image's worker runs through that role.
 
 The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo open for future S3-related services.
 
@@ -34,7 +34,7 @@ The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo ope
 └── README.md
 ```
 
-The image's worker runs the S3 browser's seven link actions itself (always through each link's IAM role, with every read's result sealed to the requester) and runs `aws-s3-bucket/entrypoint/entrypoint` for everything else, exactly as worker-bridge did: see [`worker/README.md`](./worker/README.md).
+The image's worker runs the S3 browser's seven link actions itself (always through each link's IAM role, with every read's result sealed to the requester) and runs `aws-s3-bucket/entrypoint/entrypoint` for everything else, exactly as worker-bridge does: see [`worker/README.md`](./worker/README.md).
 
 ## Service Configuration Parameters
 
@@ -49,7 +49,7 @@ Exposed in the nullplatform UI when creating/updating the service:
 | `force_destroy` | bool | `false` | | Yes |
 | `access_logs` | bool | `false` | | Yes |
 
-**Versioning and public access block are always on**: the workflow applies `true` even when `versioning` or `public_access_block` is `false`, as it always has. Every existing bucket was deployed that way, so honoring `false` would suspend versioning or remove the public access block on a service's next update; that change needs its own release.
+**Versioning and public access block are always on**: the workflow applies `true` even when `versioning` or `public_access_block` is `false`. Honoring `false` would suspend versioning or remove the public access block of a bucket on its service's next update.
 
 **Bucket naming**: `np-<sanitized-service-name>-<bucket_name_suffix>` (computed once on first create, then persisted — immutable to prevent accidental replacement on service rename).
 
@@ -105,6 +105,7 @@ The agent executing this service assumes the IAM role defined in [`aws-s3-bucket
 - S3 bucket management (`s3:CreateBucket`, `s3:PutBucketVersioning`, etc.) over `*`. The `s3:Put*` / `s3:Get*` / `s3:Delete*` groups also cover the access logs bucket (logging, ownership controls, lifecycle, bucket policy); its name starts with `np-` like the data bucket, so a stack that narrows the resource to `arn:aws:s3:::np-*` still covers it
 - IAM user management (`iam:CreateUser`, `iam:CreateAccessKey`, `iam:PutUserPolicy`, etc.) over `arn:aws:iam::*:user/np-s3-????????????????` (link users only: `np-s3-` + 16 characters)
 - IAM role management for the links' S3 browser roles (`iam:CreateRole`, `iam:PutRolePolicy`, `iam:UpdateAssumeRolePolicy`, etc.) over `arn:aws:iam::*:role/np-s3-????????????????`, and an explicit Deny on removing the permissions boundary of `np-s3-*` users and roles
+- With `link_permissions_boundary_arn` set: `iam:PutUserPermissionsBoundary` and `iam:PutRolePermissionsBoundary` over the same user and role names, only with `iam:PermissionsBoundary` equal to that ARN
 - S3 tfstate management over `arn:aws:s3:::np-service-*`
 
 ### Runtime dependencies
@@ -136,6 +137,8 @@ module "s3_requirements" {
 
   cluster_name   = "my-cluster" # names the role nullplatform_my-cluster_s3_role
   agent_role_arn = module.agent_iam.nullplatform_agent_role_arn
+  # Only with a links' permissions boundary: the same ARN as the service's link_permissions_boundary_arn.
+  # link_permissions_boundary_arn = "arn:aws:iam::<account>:policy/<boundary>"
 }
 
 # The agent role must be allowed to assume it: add it to the assume_role_arns
@@ -184,15 +187,15 @@ With `access_logs: true`, S3 server access logging records every request to the 
 
 Requests to the logs bucket without TLS are denied (log delivery, made by the S3 service principal, is exempt). Delivery is best effort and arrives minutes to hours after the request. Turning `access_logs` off, or deleting the service, deletes the logs bucket with its logs whatever `force_destroy` says: the logs bucket is never empty (even OpenTofu's own reads get logged), so it always has `force_destroy=true`.
 
-Bucket names ending in `-logs` are reserved for logs buckets, so a new service whose bucket name would end in `-logs` (`bucket_name_suffix` `logs` or ending in `-logs`) fails on create. Services created before this rule keep their name; if one ends in `-logs`, it can match the logs bucket of a service whose bucket name is the same without `-logs`.
+Bucket names ending in `-logs` are reserved for logs buckets, so a new service whose bucket name would end in `-logs` (`bucket_name_suffix` `logs` or ending in `-logs`) fails on create. The check runs only on create: an existing service whose bucket name ends in `-logs` keeps it, and that bucket can match the logs bucket of a service whose bucket name is the same without `-logs`.
 
 ### Access keys are long-lived
 
-Links use static IAM access keys for the application. Rotate by re-creating the link or manually in the AWS console if needed. The S3 browser does not use them.
+Links use static IAM access keys for the application. Rotate by re-creating the link or manually in the AWS console if needed. The S3 browser uses the link's role, not these keys.
 
 ### The S3 browser: link actions
 
-The S3 browser (the explorer UI plugin) does not use the nullplatform catalog. Every operation is a custom action of the link (`specs/links/connect/actions/`): the explorer creates it on the link (`POST /link/{id}/action`), service-api notifies the agent once the action is `pending` (after any approval configured on `service:action:create`), the image's worker runs it, and the explorer polls the action until it ends.
+In the S3 browser (the explorer UI plugin), every operation is a custom action of the link (`specs/links/connect/actions/`): the explorer creates it on the link (`POST /link/{id}/action`), service-api notifies the agent once the action is `pending` (after any approval configured on `service:action:create`), the image's worker runs it, and the explorer polls the action until it ends.
 
 | Action | Parameters | Needs on the link | Result |
 |---|---|---|---|
@@ -208,6 +211,24 @@ The worker reads the action, the link and its service back from service-api (the
 
 `delete-folder` deletes every object under the folder, at any depth (its subfolders and its own marker), in one `DeleteObjects` request: it lists the folder first and refuses one with more than 1000 objects whole (`TOO_MANY_OBJECTS`: delete its subfolders first), and never deletes the link's own root (`ROOT_NOT_ALLOWED`). Keys S3 could not delete fail the action with `NOT_ALL_DELETED` and the counts. On a versioned bucket (`versioning`, on by default) S3 only adds delete markers, so the files can be restored from the bucket's versions. The link's policy already allows it: `s3:ListBucket` on the folder and `s3:DeleteObject`, which S3 checks for every key of a `DeleteObjects`.
 
+**Gating deletes behind an approval.** The package configures no approval: a delete runs once its action is `pending`. To have a person confirm deletes, create an approval action for entity `service:action`, action `service:action:create`, at the applications' NRN (or above it), and associate a checklist specification with **one gate item per delete slug**, `delete-object` and `delete-folder`. A checklist whose items all do not apply approves by itself, so an item that names only `delete-object` lets every `delete-folder` through unconfirmed. The reads match no item and pass without asking anyone.
+
+```json
+{
+  "execution_trigger": "any_approval",
+  "items": [
+    { "id": "confirm_delete", "type": "manual", "behavior": "gate", "severity": "major",
+      "title": "Confirm the file can be deleted",
+      "applies_when": { "action_specification.slug": "delete-object" } },
+    { "id": "confirm_delete_folder", "type": "manual", "behavior": "gate", "severity": "major",
+      "title": "Confirm the folder can be deleted",
+      "applies_when": { "action_specification.slug": "delete-folder" } }
+  ]
+}
+```
+
+The worker runs an action once: an action that already ran, or was refused, is left as it is if it is set back to `pending` (`ACTION_ALREADY_RUN`).
+
 **What stays readable on the action.** Anyone with `service:action:read` on the link reads its actions, and an approval of `service:action:create` copies them. So a read's result is sealed: encrypted to a key only the browser tab that asked holds (`reply_key`, X25519 + HKDF-SHA256 + AES-256-GCM). What stays in clear is the action's parameters (keys, prefixes, search text, and the reply key, which is a public key), who created it, its status and times, a claim token, a generic message and, when it failed, an error code. `delete-object` and `delete-folder` are not sealed: they hold no data (a folder delete only counts what it deleted), and their approval can outlive the tab that asked.
 
 **Routing.** These actions must reach an agent whose AWS identity is on `link_role_trusted_principals`, with `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` set on its worker: an agent channel of source `service` filtered by `service.specification.slug` and by `specification.slug` in the seven slugs, while the service's own channel excludes them. A worker without that account leaves the seven alone, and the bash entrypoint never runs them.
@@ -220,11 +241,11 @@ The role's trust policy allows `sts:AssumeRole` only to the exact role ARNs conf
 
 **Installation prerequisite.** The S3 browser worker must run with an AWS identity that is on that list. The worker never uses the application's key, so an installation without it cannot browse any bucket: with an empty list links have no role and the S3 browser answers `LINK_ROLE_MISSING` ("not configured for this link"); with a list that does not hold the worker's role every request ends in `LINK_ROLE_DENIED`. The worker also needs `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` (the account the roles live in), see [`worker/README.md`](./worker/README.md).
 
-**Existing links.** A link created or last updated while the list was empty (or before links had a role) has no role until the service applies the link again: the S3 browser refuses it with `LINK_ROLE_MISSING` (it does not fall back to the application's key). Once the installation lists the worker's role, the link gets its role on its next update (any edit of the link). A `browser_enabled` attribute stored on a link by an earlier version of this service is ignored.
+**Links without a role.** A link created or last updated while the list was empty has no role until the service applies the link again: the S3 browser refuses it with `LINK_ROLE_MISSING` (it does not fall back to the application's key). Once the installation lists the worker's role, the link gets its role on its next update (any edit of the link).
 
 The list is one for the whole service, not per link: every principal on it can assume every link's role, for every bucket and application. Role names derive from link ids and `role_arn` is visible on the link, so the ARNs are not secret. Put only the S3 browser worker's role on the list, never an application's workload role; giving each app its own trust would need a per-link list, which this service does not have.
 
-An optional permissions boundary (`LINK_PERMISSIONS_BOUNDARY_ARN` or `link_permissions_boundary_arn`) is set on every link user and role at creation. Links created before it was set keep no boundary (the module ignores later boundary changes), and the requirements policy denies removing one.
+An optional permissions boundary (`LINK_PERMISSIONS_BOUNDARY_ARN` or `link_permissions_boundary_arn`) is set on every link user and role at creation. Set the same ARN as the requirements module's `link_permissions_boundary_arn`, which lets the service's role put exactly that boundary on the link principals. Links created before it was set keep no boundary (the module ignores later boundary changes), and the requirements policy denies removing one.
 
 ### Bucket name global uniqueness
 

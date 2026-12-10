@@ -109,8 +109,8 @@ export TOFU_MODULE_DIR="$SERVICE_PATH/permissions"
 export TOFU_INIT_VARIABLES="-backend-config=bucket=${TFSTATE_BUCKET} -backend-config=key=services/aws-s3-bucket/${SERVICE_ID}/links/${LINK_ID}.tfstate -backend-config=region=${REGION} -backend-config=use_lockfile=true"
 
 # Unlink only destroys, so the policy's contents don't matter there. Sending the stored prefix
-# would let one an older release accepted (with *, ? or $) fail validation after the keys are
-# already deleted, leaving the link stuck without credentials.
+# would let one with *, ? or $ fail validation after the keys are already deleted, leaving the
+# link stuck without credentials.
 TOFU_PATH_PREFIX="${LINK_PATH_PREFIX:-}"
 if [ "${SERVICE_ACTION_TYPE:-}" = "delete" ]; then
   TOFU_PATH_PREFIX=""

@@ -76,7 +76,7 @@ check "create with a trusted principal: link_access_key is told" true "$(cat "$T
 check "create with a trusted principal: only the configured principal may assume it" '["arn:aws:iam::123456789012:role/worker"]' "$(tfvar .trusted_principal_arns)"
 check "the module is not given a credentials mode" null "$(tfvar .credentials)"
 
-check "a browser_enabled false sent by an older form is ignored" true "$(prepare create "$(ctx create '{}' '{"browser_enabled":false}')" >/dev/null; tfvar .browser_role)"
+check "a browser_enabled false in the parameters is ignored" true "$(prepare create "$(ctx create '{}' '{"browser_enabled":false}')" >/dev/null; tfvar .browser_role)"
 check "a browser_enabled false stored on the link is ignored" true "$(prepare update "$(ctx update '{"browser_enabled":false}' '{"access_level":"read"}')" >/dev/null; tfvar .browser_role)"
 check "the module is not given browser_enabled" null "$(tfvar .browser_enabled)"
 

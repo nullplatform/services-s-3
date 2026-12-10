@@ -48,3 +48,14 @@ variable "iam_resource_tags_json" {
   type        = map(string)
   default     = {}
 }
+
+variable "link_permissions_boundary_arn" {
+  description = "The permissions boundary the aws-s3-bucket service sets on every link user and role (its link_permissions_boundary_arn / LINK_PERMISSIONS_BOUNDARY_ARN). When set, the permissions role may create link principals with exactly this boundary (iam:Put{User,Role}PermissionsBoundary on the np-s3-<16> names, conditioned on iam:PermissionsBoundary). Empty: the service sets no boundary, and no Put*PermissionsBoundary is granted."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.link_permissions_boundary_arn == "" || can(regex("^arn:aws(-us-gov|-cn)?:iam::([0-9]{12}|aws):policy/[A-Za-z0-9+=,.@_/-]+$", var.link_permissions_boundary_arn))
+    error_message = "link_permissions_boundary_arn must be empty or an IAM policy ARN: arn:<aws|aws-us-gov|aws-cn>:iam::<account-id>:policy/<name>"
+  }
+}

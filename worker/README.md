@@ -6,12 +6,11 @@ The services/s3 image's worker: one process, on [`@nullplatform/plugin`](https:/
 | Route (in order) | Takes | Answers with |
 |---|---|---|
 | `browser-action` ([`src/plugin.ts`](src/plugin.ts) `browserActionRoute`) | the S3 browser's seven custom actions of the aws-s3-bucket `connect` link, by `notification.specification.slug`: `list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`, `delete-object`, `delete-folder` | the **S3 browser** ([`src/browserAction.ts`](src/browserAction.ts)): the action read back from service-api, checked, run with a session of the link's IAM role, and reported on the action itself (a read's result sealed to the requester) |
-| `execute` ([`src/plugin.ts`](src/plugin.ts) `bridgeRoute`) | everything else: the aws-s3-bucket service and link actions, any other command | the **aws-s3-bucket bash entrypoint**, run exactly as worker-bridge v2.0.7 ran it |
+| `execute` ([`src/plugin.ts`](src/plugin.ts) `bridgeRoute`) | everything else: the aws-s3-bucket service and link actions, any other command | the **aws-s3-bucket bash entrypoint**, run exactly as worker-bridge v2.0.7 runs it |
 
-The S3 browser does not use the nullplatform catalog: no `s3_browser` specification, executors or catalog channel.
-There is no mode that opens S3 with the worker's own AWS identity, and none of the seven slugs ever reaches bash (a
-worker that cannot run them leaves them alone). The S3 store refuses any request that does not carry a link role's
-session credentials ([`src/s3.ts`](src/s3.ts)).
+The worker opens S3 only with a session of the link's IAM role, never with its own AWS identity, and none of the
+seven slugs ever reaches bash (a worker that cannot run them leaves them alone). The S3 store refuses any request that
+does not carry a link role's session credentials ([`src/s3.ts`](src/s3.ts)).
 
 ```
 src/index.ts          environment → createWorker → main (describe, exec or gRPC serve)
@@ -26,33 +25,33 @@ src/s3.ts             S3 with the role session: list, search, head, presign, pre
 src/bridge.ts         the bash entrypoint, worker-bridge's command line, environment and answer
 ```
 
-## The bash route: worker-bridge, as it was
+## The bash route
 
-Until this worker, the image's entrypoint was worker-bridge v2.0.7 (nullplatform/worker-bridge `src/index.ts`). For every
-command that is not one of the S3 browser's link actions, [`src/bridge.ts`](src/bridge.ts) does what it did:
+For every command that is not one of the S3 browser's link actions, [`src/bridge.ts`](src/bridge.ts) does what
+worker-bridge v2.0.7 (nullplatform/worker-bridge `src/index.ts`) does:
 
 - runs `bash $NP_SCOPE_ENTRYPOINT --service-path=$NP_SERVICE_PATH`, plus one `--overrides-path=<path>` per entry of the
   comma-separated `NP_OVERRIDES_PATH` (defaults `/app/entrypoint`, `/app`, none);
 - with the worker's environment as it started, plus `NP_ACTION_CONTEXT` = the delivered document (the
   `{ "notification": … }` wrapper and anything beside it, re-serialized from the parsed JSON: same JSON, not
   necessarily the same bytes; a shell's single quotes around it are already gone);
-- no timeout and no cancellation, as the bridge had none;
+- no timeout and no cancellation;
 - mirrors the entrypoint's stdout and stderr to the worker's own (to stderr only in exec mode, where stdout is the answer);
 - answers `{ exitCode, stdout, stderr }` on exit 0. Over gRPC that is byte-for-byte the bridge's result: `success: true`,
   that JSON as `data`, empty `error`/`error_code`, `exit_code: 0`, nothing streamed (`test/grpc.test.ts`).
 
-What differs, both forced by the SDK (0.4.0), whose gRPC failure carries no data:
+Where the SDK (0.4.0) shapes the answer (its gRPC failure carries no data):
 
-| | worker-bridge v2.0.7 | this worker |
-|---|---|---|
-| exit ≠ 0: result | `success: false`, `data: {exitCode, stdout, stderr}`, `error` = last 4000 chars of stderr (else stdout, else `entrypoint exited N`), `exit_code: 0`, `error_code: ""` | `success: false`, no `data`, the same `error`, `exit_code: 1`, `error_code: ENTRYPOINT_FAILED`; stdout and stderr streamed as output events, so the agent's `stdOut`/`stdErr` still carry them (plus the SDK's `ENTRYPOINT_FAILED: …` line on stderr, and a partial update per event) |
-| `Capabilities` | `NP_COMMAND_TYPES` (default `scope,service,action`) | always `action` (the agent only logs it: controlplane-agent `grpc_manager.go`) |
-| `--describe` | `{ name, version, command_types, agent: { selector, sources } }` | the SDK's manifest (`name`, `slug`, `version`, `components: []`, `runs`) plus the bridge's `command_types` and `agent` |
-| a payload that is not a JSON object | handed to bash | refused by the SDK (`MISSING_CONTEXT`); the agent only sends JSON objects (it parses the action context first) |
+| Case | Answer |
+|---|---|
+| exit ≠ 0 | `success: false`, no `data`, `error` = last 4000 chars of stderr (else stdout, else `entrypoint exited N`), `exit_code: 1`, `error_code: ENTRYPOINT_FAILED`; stdout and stderr streamed as output events, so the agent's `stdOut`/`stdErr` still carry them (plus the SDK's `ENTRYPOINT_FAILED: …` line on stderr, and a partial update per event) |
+| `Capabilities` | always `action` (the agent only logs it) |
+| `--describe` | the SDK's manifest (`name`, `slug`, `version`, `components: []`, `runs`) plus the bridge's `command_types` and `agent` |
+| a payload that is not a JSON object | refused by the SDK (`MISSING_CONTEXT`); the agent only sends JSON objects (it parses the action context first) |
 
-`NP_PACKAGE_NAME` (default `worker`) and `NP_PACKAGE_VERSION` (default `0.0.0`) name the package, as before.
+`NP_PACKAGE_NAME` (default `worker`) and `NP_PACKAGE_VERSION` (default `0.0.0`) name the package.
 
-The bash route trusts the envelope, as worker-bridge did: aws-s3-bucket reads the service and link from it, including
+The bash route trusts the envelope: aws-s3-bucket reads the service and link from it, including
 the bucket name a link policy is built from (`scripts/aws/build_permissions_context`). A caller with `agent:run_command`
 can therefore point its own link's policy at another application's bucket. Treat `agent:run_command` on this agent as
 full control of every service and link it manages (see [Residual risks](#residual-risks)).
@@ -101,27 +100,31 @@ one, so its parameters, service, bucket and user are never used.
    specification of one of the seven slugs (`GET /link_specification/{id}/action_specification`, cached for an hour and
    read again fresh when the id is not there); the link `active` or `updating`; the parameters valid (protocol.ts),
    with a usable `reply_key` for a read (43 canonical base64url characters, not a low-order point); `created_by` set.
+   **At most once:** the action has no `results` yet (`ACTION_ALREADY_RUN` otherwise, and the action is left as it
+   is). Every run leaves its claim or its refusal there and service-api merges results key by key, so an action someone
+   PATCHed back to `pending` after it ran, or after it was refused, is never run again.
    A parameter refusal (`BAD_REQUEST`) or no creator (`LINK_ACCESS_DENIED`) fails the action at once with
    `results.error.code` only, unclaimed: any run would refuse it the same way. Anything else (`ACTION_NOT_PENDING`,
-   `NOT_A_BROWSER_ACTION`, `LINK_NOT_READY`, a service-api read that failed) leaves the action alone (`ignored`).
+   `NOT_A_BROWSER_ACTION`, `LINK_NOT_READY`, `ACTION_ALREADY_RUN`, a service-api read that failed) leaves the action
+   alone (`ignored`).
 4. **Claim.** `PATCH {status: in_progress, results: {claim: <uuid>}}`. The deletes (`delete-object`, `delete-folder`) also read the action `pending`
-   right before that PATCH and, after 1 s, read it back: one runs only if its token is the one stored (as
-   run-statement does in the query browser). The reads skip the settle: a duplicate read is harmless.
+   right before that PATCH and, after 1 s, read it back: one runs only if its token is the one stored. The reads
+   skip the settle: a duplicate read is harmless.
 5. **Writes** need `S3_BROWSER_ALLOW_WRITES=1` (`WRITES_DISABLED`), and an upload at most `S3_BROWSER_UPLOAD_MAX_BYTES`
    (`UPLOAD_TOO_LARGE`).
 6. **Permission.** The action's creator holds the permission in the table above at the link's own `entity_nrn`
    (`GET /authz?nrn=&action=&user_id=`, never cached): the same check the services API makes to read or change the
    link. service-api itself only asks `service:action:create` to create the action. Anything but `{granted: true}` is
    `LINK_ACCESS_DENIED`; a check that cannot be made is `PERMISSION_CHECK_FAILED`.
-7. **The link's role.** The link must record `role_arn` (`LINK_ROLE_MISSING` otherwise: the installation does not trust
-   this worker's role yet, or the link predates that and gets its role on its next update; the application's key is
-   never a fallback). The ARN is rebuilt from the link id, `arn:<partition>:iam::<account>:role/np-s3-<first 16 chars of
+7. **The link's role.** The link must record `role_arn` (`LINK_ROLE_MISSING` otherwise: the link was created or last
+   updated while the installation's `link_role_trusted_principals` was empty, and gets its role on its next update; the
+   application's key is never a fallback). The ARN is rebuilt from the link id, `arn:<partition>:iam::<account>:role/np-s3-<first 16 chars of
    the id without dashes, lowercased>` (`LINK_ROLE_NOT_CONFIGURED` with an invalid account or partition); a recorded
    `role_arn` that differs is `LINK_ROLE_MISMATCH`, never assumed.
 8. **The bucket** and its region come only from the link's service (`NOT_A_BUCKET`, `NO_BUCKET`, `NO_BUCKET_REGION`:
    never the worker's `AWS_REGION` or us-east-1); every prefix and key stays under the
    link's `path_prefix` (`OUTSIDE_PREFIX`), and a folder to delete is never that prefix itself (`ROOT_NOT_ALLOWED`);
-   uploads and deletes need `access_level` `write` or `read-write` (`WRITE_NOT_ALLOWED`). A stored `browser_enabled` is ignored: there is no per-link switch.
+   uploads and deletes need `access_level` `write` or `read-write` (`WRITE_NOT_ALLOWED`).
 9. **STS AssumeRole** with the worker's own identity, after every check above: session `s3-browser-<action id>` (what
    CloudTrail and the bucket's access logs show), 900 s, in the bucket's region (`LINK_ROLE_DENIED` when STS refuses;
    STS's message, which names the worker's identity, goes to the worker's log only).
@@ -144,6 +147,7 @@ result. The worker's log names action ids, slugs and codes, and a message only f
 | `BAD_REQUEST` | 400 | invalid parameters or reply key (failed unclaimed, code only) |
 | `ACTION_NOT_PENDING`, `NOT_A_BROWSER_ACTION`, `ALREADY_TAKEN`, `CLAIM_LOST`, `LINK_ROLE_NOT_CONFIGURED` (no account) | | the action is left alone (`ignored`) |
 | `LINK_ACCESS_DENIED` | 403 | the creator lacks the link's permission, or the action names no creator |
+| `ACTION_ALREADY_RUN` | 409 | the action already has results: it ran or was refused before, and was set back to `pending` (left alone as it is) |
 | `LINK_NOT_READY` | 409 | the link is not active (left alone) or has no service (failed) |
 | `LINK_ROLE_MISSING` / `LINK_ROLE_NOT_CONFIGURED` / `LINK_ROLE_MISMATCH` / `LINK_ROLE_DENIED` | 409 / 409 / 403 / 403 | see step 7 and 9 |
 | `NOT_A_BUCKET` / `NO_BUCKET` / `NO_BUCKET_REGION` | 400 / 409 / 409 | the link's service is not an S3 bucket / has no bucket yet / has no `bucket_region` |
@@ -174,14 +178,13 @@ payload      = { ok: true, data } | { ok: false, error: { status, code, message 
 
 The explorers and the query browser's worker implement the same format; [`test/seal.test.ts`](test/seal.test.ts) holds the
 shared test vector (Bun's node:crypto passes it). The plaintext is capped at 512 KiB (`RESULT_TOO_LARGE`), so the
-PATCH stays under service-api's 1 MiB default body limit after base64url (what the gateway in front of it accepts is
-not verified). A late or duplicate run seals to a key the tab already dropped: nobody can open it.
+PATCH stays under service-api's 1 MiB default body limit after base64url. A late or duplicate run seals to a key the tab already dropped: nobody can open it.
 
 **In clear on the action:** its parameters (object keys, prefixes and search text, and the reply key, a public key),
 `created_by`, status and timestamps, the claim token, a generic message and, on failure, `results.error.code`.
 `delete-object`'s `key`, `status` and `message` are in clear too, and so are `delete-folder`'s `prefix`, `status`,
 counts and `message` (never a key of the folder): they hold no data, and their approval can outlive the tab (and the
-private key) that asked. Presigned URLs and upload forms are sealed and short: downloads 300 s (was 900),
+private key) that asked. Presigned URLs and upload forms are sealed and short: downloads 300 s,
 views 60 s, upload forms 300 s, all capped at the end of the 900 s role session. A presigned URL carries the role
 session's access key id (`X-Amz-Credential`) and token (`X-Amz-Security-Token`) by design; the secret never leaves the
 worker, and no session value reaches a message, an error or the log (S3 and STS messages are scrubbed of them).
@@ -195,46 +198,39 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 - **A folder delete is not atomic.** It deletes what it listed: an object written under the folder after the listing
   stays, and keys S3 refuses one by one leave the folder in part (`NOT_ALL_DELETED`). On a versioned bucket it only
   adds delete markers (the files can be restored from the bucket's versions); on an unversioned one it is final.
-- **Results are merged, never cleared.** service-api lodash-merges results, so the worker can add to them but not take
-  them away; that is why reads are sealed rather than cleared after the explorer read them.
+- **Results are merged, never cleared.** service-api merges results, so the worker can add to them but not take them
+  away. That is why reads are sealed, and what makes "no results yet" mean "never ran".
 - **The permission check leans on authz answering about another user** (`GET /authz?…&user_id=`). If authz restricts
   it, every action fails closed with `PERMISSION_CHECK_FAILED`. The check is about the user who created the action, so a
   narrowed personal API key is checked with its owner's permissions.
 - **The links' roles trust the worker's role, not the request.** Any process holding the worker's AWS identity can
   assume every link role in the account; the checks above are what bind an action to one link.
-- **The bash route trusts the whole envelope**, as worker-bridge did: the service reads the service and link from the
+- **The bash route trusts the whole envelope**: the service reads the service and link from the
   notification (`build_permissions_context` takes `bucket_name` from `service.attributes`), so a caller with
   `agent:run_command` can re-point its own link's policies at another bucket. Treat `agent:run_command` on this agent
   as full control of every service and link it manages. Closing it needs the service to re-read what it acts on.
 
-### Confirmed, and to confirm
-
-- Confirmed in main-service-api source: `GET /link/:linkId/action/:id` reads the action by its id alone
-  (`ActionController.read`), the link only authorizes; `created_by` is a string; PATCH merges `results`
-  (`ActionInstanceService.update`); `parallelize: true` custom actions skip the one-at-a-time check; a custom action that
-  writes nothing no longer re-saves the link (main-service-api#426, checked in kwik by Franco).
-- Routing by `specification.slug` is how kwik-e-mart already sends the query browser's `run-statement` link action to
-  its agent; not yet verified for these seven.
-- To confirm in kwik: the agent's API key can read and PATCH the link's actions and list the link specification's action
-  specifications; the gateway's body limit for a 512 KiB sealed result.
 ## Environment
 
 | Variable | Meaning |
 |---|---|
 | `NP_SCOPE_ENTRYPOINT`, `NP_SERVICE_PATH`, `NP_OVERRIDES_PATH` | the bash route's entrypoint, `--service-path` and `--overrides-path`s (the image sets the first two) |
 | `NP_PACKAGE_NAME`, `NP_PACKAGE_VERSION`, `NP_COMMAND_TYPES`, `NP_AGENT_SOURCES` | the package's name and version; the bridge's manifest fields, printed by `--describe` |
-| `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the S3 browser reads and reports on the link action, and reads the link (without secrets), its action specifications and its service with them (and bash gets them, as before) |
+| `NP_API_KEY`, `NP_API_URL` | injected by the agent at spawn; the S3 browser reads and reports on the link action, and reads the link (without secrets), its action specifications and its service with them (bash gets them too) |
 | `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` | 12-digit AWS account the links' IAM roles live in. **Unset: this worker is not the S3 browser's and leaves the seven actions alone.** The worker's own AWS identity must be a role listed in the aws-s3-bucket service's `link_role_trusted_principals` (or `LINK_ROLE_TRUSTED_PRINCIPALS` on the agent) and be allowed `sts:AssumeRole` on `arn:<partition>:iam::<account>:role/np-s3-*` |
 | `S3_BROWSER_LINK_ROLE_PARTITION` | partition of those role ARNs, default `aws` (e.g. `aws-cn`, `aws-us-gov`) |
 | `AWS_REGION` | not a bucket's region: that comes only from its service. `AWS_USE_DUALSTACK_ENDPOINT`, `AWS_USE_FIPS_ENDPOINT` and `AWS_ENDPOINT_URL[_S3]` are ignored for S3 too: every form and link is signed for `<bucket>.s3.<region>.amazonaws.com`, the one address the dashboard and the explorer accept |
 | `S3_BROWSER_ALLOW_IMDS` | `1` lets STS's source credential chain query EC2 instance metadata (off by default: a container without a route to it hangs); never changes bash's environment |
 | `S3_BROWSER_SPECIFICATIONS` | service specifications a link's service may be, comma list, trailing `*` = prefix; default `aws-s3-bucket*` |
 | `S3_BROWSER_ALLOW_WRITES` | `1` enables `presign-upload`, `delete-object` and `delete-folder` |
-| `S3_BROWSER_DOWNLOAD_TTL_SECONDS` | presigned download lifetime, default 300 (capped at the role session) |
-| `S3_BROWSER_VIEW_TTL_SECONDS` | lifetime of a `presign-download` with `disposition: inline`, default 60 (capped the same way) |
-| `S3_BROWSER_UPLOAD_TTL_SECONDS` | upload form lifetime, default 300 (capped at the role session) |
+| `S3_BROWSER_DOWNLOAD_TTL_SECONDS` | presigned download lifetime, default 300, at most 604800 (one week); capped at the role session |
+| `S3_BROWSER_VIEW_TTL_SECONDS` | lifetime of a `presign-download` with `disposition: inline`, default 60, at most 604800; capped the same way |
+| `S3_BROWSER_UPLOAD_TTL_SECONDS` | upload form lifetime, default 300, at most 604800; capped at the role session |
 | `S3_BROWSER_UPLOAD_MAX_BYTES` | largest file an upload form is signed for, default 104857600 (100 MiB) |
 | `S3_BROWSER_SEARCH_BUDGET_MS` | how long one `search-objects` keeps asking S3 for more keys before it answers with what it found, default 8000 |
+
+The five numeric settings above take a positive whole number (the three lifetimes at most 604800, S3's limit for a presigned URL); unset or blank is the default. Any other value (`100MB`,
+`5m`, `0`) stops the worker at startup with `[s3-browser] not starting: <variable> must be a positive whole number …`.
 
 ## Develop
 
