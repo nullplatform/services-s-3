@@ -9,7 +9,7 @@ The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo ope
 - Provisions an S3 bucket via OpenTofu (versioning, server-side encryption, public access block, optional server access logs to a separate bucket)
 - Creates a dedicated IAM user per link with an inline policy scoped to the bucket (and optional path prefix), and, while the installation configures who may assume it (`link_role_trusted_principals`), a dedicated IAM role with the same policy for the S3 browser. There is no per-link switch: every link can be browsed
 - Exposes `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` per link (each linked app gets its own IAM user), plus `BUCKET_NAME` / `BUCKET_ARN` / `BUCKET_REGION` from the service itself. The link's role is not exposed to the app credentials: its role is for the S3 browser's link actions, which the image's worker runs, and the app cannot assume it
-- Declares the S3 browser's seven custom link actions (`specs/links/connect/actions/`). The image's worker runs them through the link's role, checks the user who created each one against the link's own permissions, and seals every read's result to the browser tab that asked for it
+- Declares the S3 browser's seven custom link actions (`specs/links/connect/actions/`; created per organization, not published with the package). The image's worker runs them through the link's role, checks the user who created each one against the link's own permissions, and seals every read's result to the browser tab that asked for it
 - Stores per-instance OpenTofu state in a dedicated bucket (`np-service-<SERVICE_ID>`) with native S3 locking (`use_lockfile=true`)
 
 ## Repository Layout
@@ -174,6 +174,8 @@ The S3 browser's link actions need one more agent channel, to an agent whose AWS
 ## How the package is published
 
 Every release publishes a new revision of the package from this repository, in the same run that pushes the worker image ([`.github/workflows/release.yml`](./.github/workflows/release.yml)): the `publish-package` job applies [`aws-s3-bucket/publish`](./aws-s3-bucket/publish), a stack on tofu-modules' `service_package_publish`, which pins this tag's specs and the image by digest. The package version is the release tag, as for the image.
+
+The published revision does not carry the S3 browser's seven link actions: `service_package_publish` publishes the service and link specifications and `specs/actions/`, not the actions under `specs/links/connect/actions/`. An organization that turns on the S3 browser creates those seven action specifications under its link specification from these templates (see [The S3 browser: link actions](#the-s3-browser-link-actions)).
 
 ## Important considerations
 
