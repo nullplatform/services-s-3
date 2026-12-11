@@ -8,7 +8,7 @@
 
 # ── stage 1: compile the worker (worker/) to a static musl binary ──────────
 # The same bun the worker is tested with (.github/workflows/worker.yml bun-version): move both together.
-FROM oven/bun:1.4.2-alpine AS build
+FROM oven/bun:1.4.5-alpine AS build
 WORKDIR /w
 COPY worker/package.json worker/bun.lock worker/.npmrc ./
 RUN bun install --frozen-lockfile --production
