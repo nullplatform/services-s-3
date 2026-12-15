@@ -48,8 +48,7 @@ const browser = {
 
 const worker = createWorker({
   package: { name: env.NP_PACKAGE_NAME ?? "worker", version: env.NP_PACKAGE_VERSION ?? "0.0.0" },
-  // service_ephemeral: the channel opts into the synchronous executions of the ephemeral reads (notifications-api delivers them without storing them).
-  sources: list(env.NP_AGENT_SOURCES, "service,telemetry,service_ephemeral"),
+  sources: list(env.NP_AGENT_SOURCES, "service,telemetry"),
   commandTypes: list(env.NP_COMMAND_TYPES, "scope,service,action"),
   browser: createBrowserActionHandler(browser),
   ephemeral: createEphemeralActionHandler(browser),

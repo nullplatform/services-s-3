@@ -22,12 +22,19 @@ export type Action = (typeof BROWSER_ACTIONS)[number];
 export const SEALED_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"]);
 
 /**
- * The actions whose specifications declare `execution: { mode: "ephemeral" }` (ephemeral.ts): the
- * reads. Creating one only asks for the permission; each run is a synchronous execution whose sealed
- * answer goes back in the same call and is never stored. Their parameters carry no `reply_key`: it
- * comes with each execution. The deletes stay durable: their outcome is kept on the action.
+ * The reads that run as ephemeral link actions (ephemeral.ts): their specifications declare
+ * `"annotations": { "execution": "ephemeral", "timeout_ms": … }`. Each action runs once, through
+ * `POST /link/{id}/action/{id}/execute`, and its sealed answer goes back in that same call; nothing
+ * is stored on the action. Their `reply_key` stays a parameter, set when the action is created.
+ * `presign-upload` signs a write (`service:link:write`) and stays durable, like the deletes.
  */
-export const EPHEMERAL_ACTIONS: ReadonlySet<Action> = SEALED_ACTIONS;
+export const EPHEMERAL_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download"]);
+
+/** Whether an action specification declares the ephemeral execution, in its `annotations`. */
+export function isEphemeralSpecification(specification: { annotations?: unknown } | undefined): boolean {
+  const annotations = specification?.annotations;
+  return Boolean(annotations) && typeof annotations === "object" && !Array.isArray(annotations) && (annotations as Record<string, unknown>).execution === "ephemeral";
+}
 
 /** The deletes: results in clear, and a claim that settles before it runs (a duplicate delete is not harmless). */
 export const DELETE_ACTIONS: ReadonlySet<Action> = new Set<Action>(["delete-object", "delete-folder"]);
@@ -93,29 +100,16 @@ export function isBrowserAction(slug: unknown): slug is Action {
   return typeof slug === "string" && (BROWSER_ACTIONS as readonly string[]).includes(slug);
 }
 
-/** The parameters of an ephemeral action: the action's fields without `reply_key`, which comes with each execution. */
-export function ephemeralFields(action: Action): string[] {
-  return ACTION_FIELDS[action].filter((field) => field !== "reply_key");
-}
-
-/** An ephemeral execution's own inputs: the reply key it carries beside the action's parameters. */
-export interface ExecutionInputs {
-  replyKey: unknown;
-}
-
 /**
  * An action's parameters as the action specifications define them: only the declared fields,
  * with the rules the schemas cannot say (a key is not a folder, fits S3's limit in bytes, …).
- * A durable action's come from the action as service-api returns it; an ephemeral execution's
- * (`execution` given) from the delivery, once their digest matched the execution service-api
- * recorded, with the reply key taken from the execution and never from the parameters.
+ * Used on the action as service-api returns it, never on the notification.
  */
-export function parseParameters(action: Action, raw: unknown, execution?: ExecutionInputs): Command {
+export function parseParameters(action: Action, raw: unknown): Command {
   const input = raw === undefined || raw === null ? {} : raw;
   if (typeof input !== "object" || Array.isArray(input)) throw new CommandError("parameters must be an object", 400);
   const body = input as Record<string, unknown>;
-  const fields = execution ? ephemeralFields(action) : ACTION_FIELDS[action];
-  const extra = Object.keys(body).filter((field) => !fields.includes(field));
+  const extra = Object.keys(body).filter((field) => !ACTION_FIELDS[action].includes(field));
   if (extra.length) throw new CommandError(`unexpected parameter(s): ${extra.join(", ")}`, 400);
 
   const prefix = body.prefix === undefined || body.prefix === null ? "" : body.prefix;
@@ -157,9 +151,8 @@ export function parseParameters(action: Action, raw: unknown, execution?: Execut
     command.disposition = disposition as Disposition;
   }
   if (SEALED_ACTIONS.has(action)) {
-    const replyKey = execution ? execution.replyKey : body.reply_key;
-    if (typeof replyKey !== "string" || !REPLY_KEY.test(replyKey)) throw new CommandError("reply_key is required (the X25519 public key the result is sealed to, 43 base64url characters)", 400);
-    command.reply_key = replyKey;
+    if (typeof body.reply_key !== "string" || !REPLY_KEY.test(body.reply_key)) throw new CommandError("reply_key is required (the X25519 public key the result is sealed to, 43 base64url characters)", 400);
+    command.reply_key = body.reply_key;
   }
   return command;
 }

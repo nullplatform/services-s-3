@@ -73,9 +73,9 @@ describe("routing: the S3 browser's link actions", () => {
   });
 });
 
-/** An ephemeral execution as service-api delivers it synchronously. */
+/** An ephemeral action's execution as service-api delivers it synchronously: identifiers only. */
 const execution = (slug: string, extra: Record<string, unknown> = {}) => ({
-  notification: { id: "act-1", action: "service:action:execute", slug: `${slug}-connect`, type: "custom", parameters: { key: "a.txt" }, specification: { id: "as-1", slug }, link: { id: "lnk-1" }, execution: { id: "exe-1", executed_by: "u-1", reply_key: "k", timeout_ms: 15000 }, ...extra },
+  notification: { id: "act-1", action: "service:action:execute", type: "custom", created_by: "u-1", requested_by: "u-1", parameters_digest: "0".repeat(64), specification: { id: "as-1", slug }, link: { id: "lnk-1", specification: { id: "ls-1", slug: "connect" } }, ...extra },
 });
 
 describe("routing: ephemeral executions", () => {
@@ -92,10 +92,10 @@ describe("routing: ephemeral executions", () => {
   });
 
   test("a refused execution is a completed command too: the failure is the answer", async () => {
-    const { answer, spawned } = setup({ ephemeral: async () => ({ ok: false, code: "EXECUTION_NOT_RUNNING" }) });
+    const { answer, spawned } = setup({ ephemeral: async () => ({ ok: false, code: "ACTION_NOT_IN_PROGRESS" }) });
     const { success, output } = await answer(execution("list-objects"));
     expect(success).toBe(true);
-    expect(JSON.parse(output.data.stdout)).toEqual({ ok: false, code: "EXECUTION_NOT_RUNNING" });
+    expect(JSON.parse(output.data.stdout)).toEqual({ ok: false, code: "ACTION_NOT_IN_PROGRESS" });
     expect(spawned).toEqual([]);
   });
 });

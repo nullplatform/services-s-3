@@ -10,18 +10,19 @@
  *      link: { id, specification: {...} }, service: {...}, parameters, ... }`
  *
  * The envelope only says WHICH action this is: the action, its specification and its parameters are
- * read back from service-api, never taken from the notification (anyone who can run an agent command
- * can forge one). Then, per delivery:
+ * read back from service-api, never taken from the notification. Then, per delivery:
  *
  *   a. a worker without a link role account (S3_BROWSER_LINK_ROLE_ACCOUNT_ID) leaves the action alone
  *      without a single call: an agent that is not the S3 browser's (the provisioner) never runs it.
  *   b. an action id is taken in this process before the first await.
  *   c. verify, from service-api only: the action is `pending` (`pending_create` = an approval holds
  *      it) and of this link; its specification is the link specification's own action of one of the
- *      seven slugs; the link is active (or updating); the parameters follow the action's rules
- *      (protocol.ts) and the reads carry a usable `reply_key`; the action names its creator.
- *      Anything else is left alone (`ignored`), except refusals any run would make the same way
- *      (BAD_REQUEST, LINK_ACCESS_DENIED for no creator), which fail the action with their code only.
+ *      seven slugs, and not an ephemeral one (ACTION_IS_EPHEMERAL: those run only through
+ *      ephemeral.ts); the link is active (or updating); the action has no results yet (it never ran:
+ *      ACTION_ALREADY_RUN, left as it is); the parameters follow the action's rules (protocol.ts) and
+ *      the reads carry a usable `reply_key`; the action names its creator. Anything else is left
+ *      alone (`ignored`), except refusals any run would make the same way (BAD_REQUEST,
+ *      LINK_ACCESS_DENIED for no creator), which fail the action with their code only.
  *   d. claim: PATCH `in_progress` with a random claim token. The deletes also let the claim
  *      settle and read it back, as run-statement does (a duplicate delete is not harmless); a
  *      duplicate read is, so the reads skip that.
@@ -43,8 +44,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { type HandlerConfig, checkOpen, checkPermission, checkWrites, describe, resolveRole, runOnTarget, scrub } from "./handler";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
-import { type Action, type Command, CommandError, DELETE_ACTIONS, SEALED_ACTIONS, isBrowserAction, parseParameters } from "./protocol";
+import { type ActionSpecification, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
+import { type Action, type Command, CommandError, DELETE_ACTIONS, SEALED_ACTIONS, isBrowserAction, isEphemeralSpecification, parseParameters } from "./protocol";
 import { type AssumeRole, createAssumeRole } from "./role";
 import { type ObjectStore, StoreError } from "./s3";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
@@ -131,13 +132,16 @@ const deleteFailureMessage = (error: unknown): string => (error instanceof Comma
 export const hasLinkRoleAccount = (config: HandlerConfig): boolean => typeof config.linkRole?.accountId === "string" && config.linkRole.accountId.trim() !== "";
 
 /**
- * The slug of the link action specification `specificationId` among the action specifications of
- * the link's specification: from the cache, then fresh (a specification created since). Never a
- * slug a notification carries.
+ * The link action specification `specificationId` among the action specifications of the link's
+ * specification: from the cache, then fresh when the cache does not have it or, with `settled`
+ * given, has it in a state `settled` does not accept (a specification created or changed since).
+ * Never one a notification names.
  */
-export async function actionSlugOf(platform: Platform, linkSpecificationId: string, specificationId: unknown): Promise<string | undefined> {
-  const find = (specifications: Array<{ id: string; slug?: string }>) => specifications.find((specification) => specification.id === specificationId)?.slug;
-  return find(await platform.listLinkActionSpecifications(linkSpecificationId)) ?? find(await platform.listLinkActionSpecifications(linkSpecificationId, { fresh: true }));
+export async function actionSpecificationOf(platform: Platform, linkSpecificationId: string, specificationId: unknown, settled: (specification: ActionSpecification) => boolean = () => true): Promise<ActionSpecification | undefined> {
+  const find = (specifications: ActionSpecification[]) => specifications.find((specification) => specification.id === specificationId);
+  const cached = find(await platform.listLinkActionSpecifications(linkSpecificationId));
+  if (cached && settled(cached)) return cached;
+  return find(await platform.listLinkActionSpecifications(linkSpecificationId, { fresh: true }));
 }
 
 export function createBrowserActionHandler({ platform, store, config, assumeRole = createAssumeRole(), log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, sealMaxBytes = SEALED_MAX_BYTES }: BrowserActionOptions): BrowserActionHandler {
@@ -149,8 +153,8 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
 
   /**
    * The action as service-api has it: `pending`, of this link, of one of the S3 browser's action
-   * specifications of the link's own specification, on a link that is open, with valid parameters
-   * (and a usable reply key for a read) and a creator.
+   * specifications of the link's own specification (not an ephemeral one), on a link that is open,
+   * never run, with valid parameters (and a usable reply key for a read) and a creator.
    */
   async function verify(linkId: string, actionId: string): Promise<Verified> {
     const action: LinkAction = await platform.getLinkAction(linkId, actionId);
@@ -158,14 +162,18 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
     if (action.status !== "pending") throw new CommandError(`action ${actionId} is ${action.status ?? "unknown"}, not pending`, 409, "ACTION_NOT_PENDING");
     // service-api reads an action by its id alone (ActionController.read): the link in the path only authorizes the read.
     if (String(action.link_id ?? "") !== linkId) throw new CommandError(`action ${actionId} is not an action of link ${linkId}`, 403, "NOT_A_BROWSER_ACTION");
-    // An ephemeral action is a permission: it runs only through an execution service-api records (ephemeral.ts), never from this delivery.
-    if (action.execution_mode === "ephemeral") throw new CommandError(`action ${actionId} is ephemeral: it runs only through its executions`, 409, "ACTION_IS_EPHEMERAL");
     const link = await platform.getLink(linkId);
     if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
     // By the specification's id, never by a slug the notification carries.
-    const slug = await actionSlugOf(platform, link.specification_id, action.specification_id);
+    const specification = await actionSpecificationOf(platform, link.specification_id, action.specification_id);
+    const slug = specification?.slug;
     if (!isBrowserAction(slug)) throw new CommandError(`action ${actionId} is not one of the link's S3 browser actions`, 403, "NOT_A_BROWSER_ACTION");
+    // An ephemeral action runs only through POST …/execute (ephemeral.ts): never from this delivery, and never PATCHed here.
+    if (isEphemeralSpecification(specification)) throw new CommandError(`action ${actionId} is an ephemeral action: it runs only through its execute call`, 409, "ACTION_IS_EPHEMERAL");
     checkOpen(link, linkId);
+    // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
+    // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.
+    if (record(action.results) && Object.keys(action.results!).length > 0) throw new CommandError(`action ${actionId} already ran`, 409, "ACTION_ALREADY_RUN");
     const command = parseParameters(slug, action.parameters);
     // A key no result can be sealed to is refused now, not after S3 did the work.
     if (SEALED_ACTIONS.has(slug)) checkReplyKey(command.reply_key!);

@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { parametersDigest } from "../src/digest";
-import { EXECUTE_ACTION, isEphemeralPayload, wireCode } from "../src/ephemeral";
+import { CLOCK_SKEW_MS, EXECUTE_ACTION, EXECUTION_TIMEOUT_MAX_MS, executionTimeoutOf, isEphemeralPayload, wireCode } from "../src/ephemeral";
 import { LINK_PERMISSION } from "../src/handler";
 import { BROWSER_ACTIONS, EPHEMERAL_ACTIONS } from "../src/protocol";
 import { StoreError } from "../src/s3";
-import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, openAnswer, recordingStore, roleLink, setup } from "./support";
+import { createReplyKey, openSealed } from "../src/seal";
+import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, type SetupOptions, baseLink, ephemeralSpecifications, notificationOf, openAnswer, recordingStore, roleLink, setup } from "./support";
 
-// The S3 browser's reads as ephemeral link actions (ephemeral.ts): service-api records a running
-// execution and delivers it synchronously; the worker verifies it against service-api, runs it and
-// answers on stdout, sealed, without ever writing to the action.
+// The S3 browser's reads as ephemeral link actions (ephemeral.ts): service-api moves the action to
+// in_progress and delivers its identifiers synchronously; the worker reads the action back, runs it
+// and answers on stdout, sealed to the action's own reply key, without ever writing to the action.
 
-const READS = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"] as const;
+const READS = ["list-objects", "search-objects", "head-object", "presign-download"] as const;
 const PARAMETERS: Record<string, Record<string, unknown>> = {
   "list-objects": { prefix: "docs/" },
   "search-objects": { prefix: "docs/", query: "report" },
@@ -20,28 +21,33 @@ const PARAMETERS: Record<string, Record<string, unknown>> = {
   "delete-object": { key: "docs/a.txt" },
   "delete-folder": { prefix: "docs/" },
 };
-const OPERATION: Record<string, string> = { "list-objects": "list", "search-objects": "search", "head-object": "head", "presign-download": "presign", "presign-upload": "presignUpload" };
+const OPERATION: Record<string, string> = { "list-objects": "list", "search-objects": "search", "head-object": "head", "presign-download": "presign" };
+/** Another tab's key pair: never the one an answer is sealed to. */
+const OTHER = createReplyKey(Buffer.alloc(32, 0x22));
+
+/** The worker with this repository's specifications: the four reads ephemeral. */
+const ephemeralSetup = (links?: Parameters<typeof setup>[0], options: SetupOptions = {}) => setup(links, { specifications: ephemeralSpecifications, ...options });
 
 describe("an execution the worker runs", () => {
-  test("each of the five reads answers ok with its data sealed to the execution's reply key, and never writes to the action", async () => {
+  test("each of the four reads answers ok with its data sealed to the action's reply key, and never writes to the action", async () => {
     expect([...EPHEMERAL_ACTIONS].sort()).toEqual([...READS].sort());
     for (const slug of READS) {
-      const env = setup(undefined, { allowWrites: true });
+      const env = ephemeralSetup();
       const ran = await env.execute(slug, PARAMETERS[slug]);
       expect([slug, ran.answer.ok, ran.answer.code]).toEqual([slug, true, undefined]);
       expect(Object.keys(ran.answer).sort()).toEqual(["ok", "sealed"]);
       expect(ran.opened?.ok).toBe(true);
-      expect(env.calls.map((call) => call.op).filter((op) => op !== "exists")).toEqual([OPERATION[slug]!]);
+      expect(env.calls.map((call) => call.op)).toEqual([OPERATION[slug]!]);
       expect(env.updates).toEqual([]);
-      expect(env.actions.get(ran.id)!.status).toBe("pending");
-      // The execution is read first: the proof the delivery is genuine, before anything else.
-      expect(env.seen[0]).toBe(`execution ${ran.executionId}`);
+      expect(env.actions.get(ran.id)!.status).toBe("in_progress");
+      // The action is read first: the proof the delivery is genuine, before anything else.
+      expect(env.seen[0]).toBe(`action ${ran.id}`);
       expect(env.asked).toEqual([`u-1 ${LINK_PERMISSION[slug]} ${APP_NRN}`]);
     }
   });
 
   test("the reads run through the link's own role, in a session named after the action", async () => {
-    const env = setup({ [ROLE_LINK_ID]: roleLink() });
+    const env = ephemeralSetup({ [ROLE_LINK_ID]: roleLink() });
     const ran = await env.execute("list-objects", { prefix: "docs/" }, { linkId: ROLE_LINK_ID });
     expect(ran.answer.ok).toBe(true);
     expect(env.assumed).toHaveLength(1);
@@ -49,37 +55,49 @@ describe("an execution the worker runs", () => {
     expect(env.calls[0]!.target).toMatchObject({ bucket: "link-bucket", region: "sa-east-1", credentials: { accessKeyId: SESSION.accessKeyId } });
   });
 
-  test("the same permission runs several times: each execution is its own, and the action is left as it was", async () => {
-    const env = setup();
-    const first = env.startExecution("list-objects", { prefix: "docs/" });
-    const firstAnswer = await env.ephemeral(first.payload);
-    // service-api closed the first execution and records a second one of the same action.
-    env.executions.get(first.executionId)!.status = "success";
-    const second = env.startExecution("list-objects", { prefix: "docs/" }, { action: { id: first.id } });
-    const secondAnswer = await env.ephemeral(second.payload);
-    expect([firstAnswer.ok, secondAnswer.ok]).toEqual([true, true]);
-    expect(env.calls).toHaveLength(2);
-    expect(env.updates).toEqual([]);
-    // A late redelivery of the first finds it closed.
-    expect(await env.ephemeral(first.payload)).toMatchObject({ ok: false, code: "EXECUTION_NOT_RUNNING" });
-  });
-
-  test("an approved permission (pending_create, approval granted) runs: service-api already decided it holds", async () => {
-    const env = setup();
-    const ran = await env.execute("head-object", { key: "docs/a.txt" }, { action: { status: "pending_create" } });
-    expect(ran.answer.ok).toBe(true);
-  });
-
   test("the stored specification decides which read runs, never the delivery's slug", async () => {
-    const env = setup();
-    const { id, executionId, payload } = env.startExecution("head-object", { key: "docs/a.txt" });
+    const env = ephemeralSetup();
+    const { id, payload } = env.startExecution("head-object", { key: "docs/a.txt" });
     const answer = await env.ephemeral({ ...payload, specification: { id: SPEC_ID["list-objects"], slug: "list-objects" } });
-    expect(openAnswer(id, executionId, answer).data).toMatchObject({ key: "docs/a.txt" });
+    expect(openAnswer(id, answer).data).toMatchObject({ key: "docs/a.txt" });
     expect(env.calls.map((call) => call.op)).toEqual(["head"]);
+  });
+
+  test("a specification cached before it became ephemeral is read again, fresh", async () => {
+    const env = ephemeralSetup(undefined, { specifications: (fresh) => (fresh ? ephemeralSpecifications() : ephemeralSpecifications().map((specification) => ({ ...specification, annotations: {} }))) });
+    const ran = await env.execute("list-objects", { prefix: "docs/" });
+    expect(ran.answer.ok).toBe(true);
+    expect(env.seen).toContain("specifications ls-connect fresh");
   });
 });
 
-describe("refusals: the answer says why, sealed; no S3 call", () => {
+describe("the answer is sealed to the action's own reply key", () => {
+  const keys = { reply_key: OTHER.replyKey, parameters: { prefix: "docs/", reply_key: OTHER.replyKey }, execution: { reply_key: OTHER.replyKey } };
+
+  test("a key in the delivery is never used: the answer opens with the key stored on the action, and with no other", async () => {
+    const env = ephemeralSetup();
+    const ran = await env.execute("list-objects", { prefix: "docs/" }, { notification: keys });
+    expect(ran.answer.ok).toBe(true);
+    expect(ran.opened).toMatchObject({ ok: true, data: { prefix: "docs/" } });
+    expect(() => openSealed(ran.answer.sealed!, OTHER.privateKey, ran.id)).toThrow();
+  });
+
+  test("so is a failure's: its details open only with the action's key", async () => {
+    const env = ephemeralSetup(undefined, { grants: () => false });
+    const ran = await env.execute("list-objects", { prefix: "docs/" }, { notification: keys });
+    expect(ran.answer.code).toBe("LINK_ACCESS_DENIED");
+    expect(ran.error?.code).toBe("LINK_ACCESS_DENIED");
+    expect(() => openSealed(ran.answer.sealed!, OTHER.privateKey, ran.id)).toThrow();
+  });
+
+  test("the seal is bound to the action id: it does not open as another action's answer", async () => {
+    const env = ephemeralSetup();
+    const ran = await env.execute("head-object", { key: "docs/a.txt" });
+    expect(() => openSealed(ran.answer.sealed!, CLIENT.privateKey, "act-other")).toThrow();
+  });
+});
+
+describe("refusals: the code alone before the action is verified; no S3 call, no write", () => {
   const refused = async (env: ReturnType<typeof setup>, slug: string, options: Parameters<ReturnType<typeof setup>["execute"]>[2], parameters = PARAMETERS[slug]) => {
     const ran = await env.execute(slug, parameters, options);
     expect(ran.answer.ok).toBe(false);
@@ -88,128 +106,145 @@ describe("refusals: the answer says why, sealed; no S3 call", () => {
     return ran;
   };
 
-  test("an execution that is not running: closed, or never recorded", async () => {
-    for (const status of ["success", "failed", undefined]) {
-      const env = setup();
-      const ran = await refused(env, "list-objects", { execution: { status } });
-      expect(ran.answer.code).toBe("EXECUTION_NOT_RUNNING");
-      expect(ran.error).toMatchObject({ status: 409, code: "EXECUTION_NOT_RUNNING" });
-      expect(env.seen).toEqual([`execution ${ran.executionId}`]);
+  test("an action that is not in_progress: not executed yet, waiting for an approval, or ended", async () => {
+    for (const status of ["pending", "pending_create", "success", "failed", "cancelled", undefined]) {
+      const env = ephemeralSetup();
+      const ran = await refused(env, "list-objects", { action: { status } });
+      expect([status, ran.answer]).toEqual([status, { ok: false, code: "ACTION_NOT_IN_PROGRESS" }]);
+      expect(env.seen).toEqual([`action ${ran.id}`]);
     }
-    const env = setup();
-    const { id, payload } = env.startExecution("list-objects", {});
-    const answer = await env.ephemeral({ ...payload, execution: { ...(payload.execution as object), id: "exe-forged" } });
-    expect(openAnswer(id, "exe-forged", answer).answer.code).toBe("NOT_FOUND");
+    const env = ephemeralSetup();
+    const answer = await env.ephemeral({ ...env.startExecution("list-objects", {}).payload, id: "act-unknown" });
+    expect(answer).toEqual({ ok: false, code: "NOT_FOUND" });
   });
 
-  test("an execution of another action, or by another user than the one who created the action", async () => {
+  test("an action created by another user than the one the execution was asked for", async () => {
     const cases: Array<[string, Parameters<ReturnType<typeof setup>["execute"]>[2]]> = [
-      ["EXECUTION_MISMATCH", { delivered: { executed_by: "u-2" } }],
-      ["LINK_ACCESS_DENIED", { execution: { executed_by: null } }],
-      ["LINK_ACCESS_DENIED", { execution: { executed_by: "" } }],
-      ["NOT_ACTION_CREATOR", { execution: { executed_by: "u-2" }, delivered: { executed_by: "u-2" } }],
-      ["NOT_ACTION_CREATOR", { action: { created_by: null } }],
+      ["NOT_ACTION_CREATOR", { notification: { requested_by: "u-2" } }],
+      ["NOT_ACTION_CREATOR", { action: { created_by: "u-2" } }],
+      ["LINK_ACCESS_DENIED", { action: { created_by: null } }],
+      ["LINK_ACCESS_DENIED", { action: { created_by: "" } }],
     ];
     for (const [code, options] of cases) {
-      const env = setup();
-      expect([code, (await refused(env, "list-objects", options)).answer.code]).toEqual([code, code]);
+      const env = ephemeralSetup();
+      expect([code, (await refused(env, "list-objects", options)).answer]).toEqual([code, { ok: false, code }]);
     }
-    // service-api's execution names another action (it 404s, but the worker does not count on it).
-    const env = setup();
-    const { id, executionId, payload } = env.startExecution("list-objects", {});
-    const fake = env.platform.getLinkActionExecution;
-    env.platform.getLinkActionExecution = async (...args) => ({ ...(await fake(...args)), action_id: "act-other" });
-    expect(openAnswer(id, executionId, await env.ephemeral(payload)).answer.code).toBe("EXECUTION_MISMATCH");
   });
 
-  test("parameters other than the ones service-api recorded never run", async () => {
+  test("parameters other than the ones the execution was started for never run", async () => {
     for (const [name, options] of [
-      ["another key", { notification: { parameters: { key: "secret/other.txt" } } }],
-      ["an extra field", { notification: { parameters: { key: "docs/a.txt", reply_key: CLIENT.replyKey } } }],
-      ["no parameters", { notification: { parameters: undefined } }],
-      ["no digest recorded", { execution: { parameters_digest: null } }],
+      ["the stored parameters changed", { action: { parameters: { key: "docs/b.txt", reply_key: CLIENT.replyKey } } }],
+      ["another digest", { notification: { parameters_digest: parametersDigest({ key: "docs/b.txt", reply_key: CLIENT.replyKey }) } }],
+      ["parameters in the delivery", { notification: { parameters: { key: "docs/b.txt" }, parameters_digest: parametersDigest({ key: "docs/b.txt" }) } }],
     ] as const) {
-      const env = setup();
+      const env = ephemeralSetup();
       const ran = await refused(env, "head-object", options as Parameters<ReturnType<typeof setup>["execute"]>[2]);
-      expect([name, ran.answer.code]).toEqual([name, "PARAMETERS_MISMATCH"]);
-      // Refused before the action, the link or authz were read.
-      expect(env.seen).toEqual([`execution ${ran.executionId}`]);
+      expect([name, ran.answer]).toEqual([name, { ok: false, code: "PARAMETERS_MISMATCH" }]);
+      // Refused before the link or authz were read.
+      expect(env.seen).toEqual([`action ${ran.id}`]);
     }
   });
 
-  test("the action must be this link's, ephemeral, and one of the five reads of the link's specification", async () => {
-    const cases: Array<[string, string, Parameters<ReturnType<typeof setup>["execute"]>[2]]> = [
+  test("the action must be this link's, of an ephemeral specification, and one of the four reads of the link's specification", async () => {
+    const durable = () => ephemeralSpecifications().map((specification) => ({ ...specification, annotations: {} }));
+    const everyAnnotated = () => ephemeralSpecifications().map((specification) => ({ ...specification, annotations: { execution: "ephemeral", timeout_ms: 20000 } }));
+    const cases: Array<[string, string, Parameters<ReturnType<typeof setup>["execute"]>[2], SetupOptions?]> = [
       ["NOT_A_BROWSER_ACTION", "list-objects", { action: { link_id: "lnk-2" } }],
-      ["ACTION_NOT_EPHEMERAL", "list-objects", { action: { execution_mode: "durable" } }],
-      ["ACTION_NOT_EPHEMERAL", "list-objects", { action: { execution_mode: undefined } }],
-      ["NOT_A_BROWSER_ACTION", "delete-object", {}],
-      ["NOT_A_BROWSER_ACTION", "delete-folder", {}],
-      ["NOT_A_BROWSER_ACTION", "rotate-key", {}],
+      ["ACTION_NOT_EPHEMERAL", "list-objects", {}, { specifications: durable }],
+      ["NOT_A_BROWSER_ACTION", "presign-upload", {}, { specifications: everyAnnotated, allowWrites: true }],
+      ["NOT_A_BROWSER_ACTION", "delete-object", {}, { specifications: everyAnnotated, allowWrites: true }],
+      ["NOT_A_BROWSER_ACTION", "delete-folder", {}, { specifications: everyAnnotated, allowWrites: true }],
+      ["NOT_A_BROWSER_ACTION", "rotate-key", {}, { specifications: everyAnnotated }],
       ["NOT_A_BROWSER_ACTION", "list-objects", { action: { specification_id: "as-elsewhere" } }],
     ];
-    for (const [code, slug, options] of cases) {
-      const env = setup(undefined, { allowWrites: true });
-      expect([code, slug, (await refused(env, slug, options, PARAMETERS[slug] ?? {})).answer.code]).toEqual([code, slug, code]);
+    for (const [code, slug, options, setupOptions] of cases) {
+      const env = ephemeralSetup(undefined, setupOptions);
+      expect([code, slug, (await refused(env, slug, options, PARAMETERS[slug] ?? {})).answer]).toEqual([code, slug, { ok: false, code }]);
+    }
+  });
+
+  test("an action that moved to in_progress longer ago than its specification's timeout, plus the clock margin", async () => {
+    const T = Date.parse("2026-06-01T12:00:00.000Z");
+    const at = (ms: number) => new Date(T - ms).toISOString();
+    const timeout = 20000;
+    const cases: Array<[string, unknown, boolean]> = [
+      ["just now", at(0), true],
+      ["at the edge", at(timeout + CLOCK_SKEW_MS), true],
+      ["past the edge", at(timeout + CLOCK_SKEW_MS + 1), false],
+      ["an hour ago", at(3_600_000), false],
+      ["ahead, within the margin", at(-CLOCK_SKEW_MS), true],
+      ["ahead, past the margin", at(-CLOCK_SKEW_MS - 1), false],
+      ["a date with no time", "2026-06-01", false],
+      ["no time at all", undefined, false],
+      ["not a time", "soon", false],
+    ];
+    for (const [name, updated_at, runs] of cases) {
+      const env = ephemeralSetup(undefined, { now: () => T });
+      const ran = await env.execute("list-objects", { prefix: "docs/" }, { action: { updated_at: updated_at as string } });
+      expect([name, ran.answer.ok, ran.answer.code]).toEqual([name, runs, runs ? undefined : "ACTION_EXPIRED"]);
+      if (!runs) expect([name, env.calls, ran.answer.sealed]).toEqual([name, [], undefined]);
+    }
+    // A specification without a timeout is held to the longest service-api waits.
+    for (const [ms, runs] of [[EXECUTION_TIMEOUT_MAX_MS + CLOCK_SKEW_MS, true], [EXECUTION_TIMEOUT_MAX_MS + CLOCK_SKEW_MS + 1, false]] as const) {
+      const env = ephemeralSetup(undefined, { now: () => T, specifications: () => ephemeralSpecifications().map((specification) => ({ ...specification, annotations: specification.annotations?.execution ? { execution: "ephemeral" } : {} })) });
+      expect([ms, (await env.execute("list-objects", {}, { action: { updated_at: at(ms) } })).answer.ok]).toEqual([ms, runs]);
     }
   });
 
   test("a link that is not open, or names no specification", async () => {
     for (const link of [baseLink({ status: "deleting" }), baseLink({ specification_id: undefined })]) {
-      const env = setup({ "lnk-1": link });
-      expect((await refused(env, "list-objects", {})).answer.code).toBe("LINK_NOT_READY");
+      const env = ephemeralSetup({ "lnk-1": link });
+      expect((await refused(env, "list-objects", {})).answer).toEqual({ ok: false, code: "LINK_NOT_READY" });
     }
   });
 
-  test("the reply key comes with the execution, never in the parameters, and must be usable", async () => {
-    const env = setup();
-    const inParameters = await refused(env, "list-objects", {}, { prefix: "docs/", reply_key: CLIENT.replyKey });
-    expect(inParameters.answer.code).toBe("BAD_REQUEST");
-    expect(inParameters.error?.message).toContain("reply_key");
-    // No key, or not a usable one: refused with the code alone, nothing to seal to.
+  test("an action whose reply key is missing or unusable: refused with the code alone, nothing to seal to", async () => {
     for (const reply_key of [undefined, "short", "A".repeat(43)]) {
-      const env = setup();
-      const ran = await refused(env, "list-objects", { delivered: { reply_key } });
-      expect(ran.answer).toEqual({ ok: false, code: "BAD_REQUEST" });
+      const env = ephemeralSetup();
+      const parameters = reply_key === undefined ? { prefix: "docs/" } : { prefix: "docs/", reply_key };
+      const ran = await refused(env, "list-objects", { replyKey: false }, parameters);
+      expect([reply_key, ran.answer]).toEqual([reply_key, { ok: false, code: "BAD_REQUEST" }]);
     }
+  });
+
+  test("invalid parameters, once the action is verified: BAD_REQUEST, the details sealed", async () => {
+    const env = ephemeralSetup();
+    const ran = await refused(env, "list-objects", {}, { prefix: "/bad" });
+    expect(ran.answer.code).toBe("BAD_REQUEST");
+    expect(ran.error?.message).toContain("prefix");
   });
 
   test("the user who created the action must hold the link permission the read needs", async () => {
-    const env = setup(undefined, { allowWrites: true, grants: () => false });
+    const env = ephemeralSetup(undefined, { grants: () => false });
     for (const slug of READS) {
       const ran = await refused(env, slug, {});
       expect([slug, ran.answer.code, ran.error?.message]).toEqual([slug, "LINK_ACCESS_DENIED", expect.stringContaining(LINK_PERMISSION[slug]!)]);
     }
   });
 
-  test("presign-upload only on a worker that allows writes", async () => {
-    const env = setup();
-    expect((await refused(env, "presign-upload", {})).answer.code).toBe("WRITES_DISABLED");
-  });
-
   test("a worker without a link role account answers without a single call", async () => {
     for (const linkRole of [{}, { accountId: "" }]) {
-      const env = setup(undefined, { linkRole });
+      const env = ephemeralSetup(undefined, { linkRole });
       const ran = await refused(env, "list-objects", {});
-      expect(ran.answer.code).toBe("LINK_ROLE_NOT_CONFIGURED");
-      expect(ran.error?.code).toBe("LINK_ROLE_NOT_CONFIGURED");
+      expect(ran.answer).toEqual({ ok: false, code: "LINK_ROLE_NOT_CONFIGURED" });
       expect(env.seen).toEqual([]);
     }
   });
 
-  test("a delivery with no valid action, link or execution id is refused without a call", async () => {
-    const env = setup();
+  test("a delivery with no valid action id, link id, requester or parameters digest is refused without a call", async () => {
+    const env = ephemeralSetup();
     const { payload } = env.startExecution("list-objects", {});
-    for (const broken of [{ id: "../x" }, { link: { id: 7 } }, { link: undefined }, { execution: { reply_key: CLIENT.replyKey } }, { execution: "exe-1" }]) {
-      expect((await env.ephemeral({ ...payload, ...broken })).code).toBe("BAD_REQUEST");
+    for (const broken of [{ id: "../x" }, { id: undefined }, { link: { id: 7 } }, { link: undefined }, { requested_by: undefined }, { requested_by: "" }, { requested_by: 7 }, { parameters_digest: undefined }, { parameters_digest: "abc" }, { parameters_digest: "A".repeat(64) }]) {
+      expect([broken, await env.ephemeral({ ...payload, ...broken })]).toEqual([broken, { ok: false, code: "BAD_REQUEST" }]);
     }
     expect(env.seen).toEqual([]);
   });
 
-  test("a second delivery of the same execution while the first runs is refused", async () => {
-    const env = setup();
+  test("a second delivery of the same action while the first runs is refused", async () => {
+    const env = ephemeralSetup();
     const { payload } = env.startExecution("list-objects", {});
     const [first, second] = await Promise.all([env.ephemeral(payload), env.ephemeral(payload)]);
-    expect([first.ok, second.ok, second.code]).toEqual([true, false, "ALREADY_TAKEN"]);
+    expect([first.ok, second]).toEqual([true, { ok: false, code: "ALREADY_TAKEN" }]);
     expect(env.calls).toHaveLength(1);
   });
 });
@@ -220,7 +255,7 @@ describe("failures after the checks", () => {
     store.head = async () => {
       throw new StoreError("NoSuchKey: The specified key does not exist.", 404, "NoSuchKey");
     };
-    const env = setup(undefined, { store });
+    const env = ephemeralSetup(undefined, { store });
     const ran = await env.execute("head-object", { key: "docs/a.txt" });
     expect(ran.answer.code).toBe("NO_SUCH_KEY");
     expect(ran.error).toEqual({ status: 404, code: "NoSuchKey", message: "NoSuchKey: The specified key does not exist." });
@@ -228,22 +263,22 @@ describe("failures after the checks", () => {
   });
 
   test("a result too large to seal answers RESULT_TOO_LARGE", async () => {
-    const env = setup(undefined, { sealMaxBytes: 64 });
+    const env = ephemeralSetup(undefined, { sealMaxBytes: 64 });
     const ran = await env.execute("list-objects", { prefix: "docs/" });
     expect(ran.answer).toMatchObject({ ok: false, code: "RESULT_TOO_LARGE" });
   });
 
   test("a service-api read that fails answers PLATFORM, without running anything", async () => {
-    for (const failing of ["execution", "action", "link", "specifications"]) {
-      const env = setup(undefined, { failing: [failing] });
+    for (const failing of ["action", "link", "specifications"]) {
+      const env = ephemeralSetup(undefined, { failing: [failing] });
       const ran = await env.execute("list-objects", {});
-      expect([failing, ran.answer.code]).toEqual([failing, "PLATFORM"]);
+      expect([failing, ran.answer]).toEqual([failing, { ok: false, code: "PLATFORM" }]);
       expect(env.calls).toEqual([]);
     }
   });
 
   test("an STS failure leaves no credential in the answer", async () => {
-    const env = setup({ [ROLE_LINK_ID]: roleLink() }, { sts: async () => Promise.reject(Object.assign(new Error(`denied for ${SESSION.secretAccessKey}`), { name: "AccessDenied" })) });
+    const env = ephemeralSetup({ [ROLE_LINK_ID]: roleLink() }, { sts: async () => Promise.reject(Object.assign(new Error(`denied for ${SESSION.secretAccessKey}`), { name: "AccessDenied" })) });
     const ran = await env.execute("list-objects", {}, { linkId: ROLE_LINK_ID });
     expect(ran.answer.code).toBe("LINK_ROLE_DENIED");
     expect(JSON.stringify(ran)).not.toContain(SESSION.secretAccessKey);
@@ -252,30 +287,39 @@ describe("failures after the checks", () => {
 
 describe("what leaves the worker", () => {
   test("the log names ids, slugs and codes, never a parameter, the reply key or the answer; no credential anywhere", async () => {
-    const env = setup(undefined, { allowWrites: true });
+    const env = ephemeralSetup();
     const answers: string[] = [];
     for (const slug of READS) answers.push(JSON.stringify(await env.execute(slug, PARAMETERS[slug])));
     answers.push(JSON.stringify(await env.execute("list-objects", { prefix: "/bad" })));
-    answers.push(JSON.stringify(await env.execute("list-objects", { prefix: "docs/" }, { notification: { parameters: { prefix: "other/" } } })));
+    answers.push(JSON.stringify(await env.execute("list-objects", { prefix: "docs/" }, { action: { parameters: { prefix: "other/", reply_key: CLIENT.replyKey } } })));
     const log = env.logs.join("\n");
     expect(log).toContain("[s3-browser]");
-    for (const word of ["docs/", "other/", "report", "a.txt", "new.txt", "link-bucket", "/bad", CLIENT.replyKey, "https://"]) expect(log).not.toContain(word);
+    for (const word of ["docs/", "other/", "report", "a.txt", "link-bucket", "/bad", CLIENT.replyKey, "https://"]) expect(log).not.toContain(word);
     for (const text of [log, ...answers]) for (const value of [SECRET, KEY_ID, ...Object.values(SESSION)]) expect(text).not.toContain(value);
   });
 
-  test("a durable delivery of an ephemeral action is left alone: it runs only through an execution", async () => {
-    const env = setup();
-    const { id } = env.startExecution("list-objects", { prefix: "docs/" });
-    const outcome = await env.handler({ id, action: "service:action:create", specification: { id: SPEC_ID["list-objects"], slug: "list-objects" }, link: { id: "lnk-1" }, parameters: { prefix: "docs/", reply_key: CLIENT.replyKey } });
+  test("a durable delivery of an ephemeral action is left alone: it runs only through its execute call, and is never written", async () => {
+    const env = ephemeralSetup();
+    const id = env.create("list-objects", { prefix: "docs/" });
+    const outcome = await env.handler(notificationOf(id, "list-objects", "lnk-1", {}));
     expect(outcome).toMatchObject({ status: "ignored", code: "ACTION_IS_EPHEMERAL" });
+    expect(env.actions.get(id)!.status).toBe("pending");
     expect(env.updates).toEqual([]);
     expect(env.calls).toEqual([]);
+  });
+
+  test("presign-upload stays durable: the durable route runs it, and the ephemeral route refuses it", async () => {
+    const env = ephemeralSetup(undefined, { allowWrites: true });
+    const ran = await env.run("presign-upload", PARAMETERS["presign-upload"]);
+    expect(ran.outcome.status).toBe("success");
+    const executed = await env.execute("presign-upload", PARAMETERS["presign-upload"]);
+    expect(executed.answer).toEqual({ ok: false, code: "NOT_A_BROWSER_ACTION" });
   });
 });
 
 describe("the pieces", () => {
-  test("the digest is service-api's, byte for byte (vectors from main-service-api src/lib/parametersDigest.js)", () => {
-    expect(parametersDigest({ sql: "select 1 -- ñ", limit: 200, nested: { b: 1, a: [2, { d: 1, c: " " }] } })).toBe("bfc6b87eb1112fbf78549d2b0dc5cb018be589e7af6a7a90d3b2b17f97af8b32");
+  test("the digest matches service-api's, byte for byte", () => {
+    expect(parametersDigest({ sql: "select 1 -- ñ", limit: 200, nested: { b: 1, a: [2, { d: 1, c: "\u2028" }] } })).toBe("bfc6b87eb1112fbf78549d2b0dc5cb018be589e7af6a7a90d3b2b17f97af8b32");
     expect(parametersDigest(undefined)).toBe("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
     expect(parametersDigest(null)).toBe(parametersDigest({}));
     expect(parametersDigest({ prefix: "docs/" })).toBe("af01a8a47caac3fd5f01545d1de4ed3e041257192cf0c45d6f6bd86b77c6b8c4");
@@ -296,9 +340,16 @@ describe("the pieces", () => {
     for (const code of ["", "123", "--"]) expect(wireCode(code)).toBe("WORKER");
   });
 
+  test("an execution's timeout: the specification's, within service-api's limit", () => {
+    expect(executionTimeoutOf({ id: "s", annotations: { execution: "ephemeral", timeout_ms: 20000 } })).toBe(20000);
+    for (const annotations of [{ execution: "ephemeral" }, { timeout_ms: 0 }, { timeout_ms: 30000 }, { timeout_ms: 1.5 }, { timeout_ms: "20000" }, null, undefined]) {
+      expect([annotations, executionTimeoutOf({ id: "s", annotations })]).toEqual([annotations, EXECUTION_TIMEOUT_MAX_MS]);
+    }
+  });
+
   test("which payloads are executions", () => {
     expect(isEphemeralPayload({ action: EXECUTE_ACTION })).toBe(true);
     for (const action of ["service:action:create", "service:action:update", undefined]) expect(isEphemeralPayload({ action, specification: { slug: "list-objects" } })).toBe(false);
-    expect(BROWSER_ACTIONS.filter((slug) => !EPHEMERAL_ACTIONS.has(slug))).toEqual(["delete-object", "delete-folder"]);
+    expect(BROWSER_ACTIONS.filter((slug) => !EPHEMERAL_ACTIONS.has(slug))).toEqual(["presign-upload", "delete-object", "delete-folder"]);
   });
 });

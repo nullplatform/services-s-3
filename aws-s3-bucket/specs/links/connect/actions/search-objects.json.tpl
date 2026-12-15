@@ -2,19 +2,19 @@
   "name": "Search objects",
   "slug": "search-objects",
   "type": "custom",
-  "annotations": {},
-  "retryable": false,
-  "parallelize": true,
-  "execution": {
-    "mode": "ephemeral",
+  "annotations": {
+    "execution": "ephemeral",
     "timeout_ms": 20000
   },
+  "retryable": false,
+  "parallelize": true,
   "parameters": {
     "schema": {
       "type": "object",
       "$schema": "http://json-schema.org/draft-07/schema#",
       "required": [
-        "query"
+        "query",
+        "reply_key"
       ],
       "uiSchema": {
         "type": "VerticalLayout",
@@ -61,6 +61,12 @@
           "title": "Limit",
           "minimum": 1,
           "maximum": 1000
+        },
+        "reply_key": {
+          "type": "string",
+          "title": "Reply key",
+          "pattern": "^[A-Za-z0-9_-]{43}$",
+          "description": "The X25519 public key (base64url, no padding) the S3 explorer made for this one action: the result is sealed to it. A public key, not a secret."
         }
       },
       "additionalProperties": false
