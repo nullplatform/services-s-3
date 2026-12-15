@@ -59,51 +59,55 @@ full control of every service and link it manages (see [Residual risks](#residua
 
 ## The ephemeral-action route: the reads, answered in the same call
 
-The five reads (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`) declare
-`"execution": { "mode": "ephemeral", "timeout_ms": … }` in their specifications, and their parameters no longer carry
-`reply_key`. Creating one is asking for the permission: service-api notifies nobody, on create or on approval. The
-explorer runs it, as many times as the permission holds, and the answer never touches the platform:
+The four reads (`list-objects`, `search-objects`, `head-object`, `presign-download`) declare
+`"annotations": { "execution": "ephemeral", "timeout_ms": 20000 }` in their specifications. The explorer creates the
+action as any other, with a fresh `reply_key` among its parameters; service-api does not notify the agent when it
+becomes `pending` (after any approval). The explorer then executes it, once, and the answer is never stored:
 
 ```
-explorer ── POST /link/{id}/action {specification_id, parameters} ──▶ service-api: pending (granted) | pending_create (approval)
-explorer ── POST /link/{id}/action/{actionId}/execute {reply_key} ──▶ service-api: creator? permission? ── records a running execution
-service-api ── POST /notification source service_ephemeral, sync, responder_only, never stored ──▶ agent ──▶ this worker
-worker ── GET the execution, the action, the link, its action specifications ── /authz ── link's service ── STS AssumeRole ──▶ S3
+explorer ── POST /link/{id}/action {specification_id, parameters + reply_key} ──▶ service-api: pending | pending_create (approval)
+explorer ── POST /link/{id}/action/{actionId}/execute ──▶ service-api: creator? pending → in_progress (one caller wins)
+service-api ── sync notification, source service, responder_only, response not stored, identifiers only ──▶ agent ──▶ this worker
+worker ── GET the action, the link, its action specifications ── /authz ── link's service ── STS AssumeRole ──▶ S3
 worker ── stdout {ok: true, sealed} | {ok: false, code, sealed?} ──▶ agent ──▶ notifications-api ──▶ service-api ──▶ explorer (same HTTP call)
 ```
 
-Per delivery ([`src/ephemeral.ts`](src/ephemeral.ts)), failing closed, every refusal an answer (`ok: false`):
+The delivery carries identifiers only: the action `id`, `link.id`, the specification ids and slugs, `created_by`,
+`requested_by` (who called execute) and `parameters_digest`. Never the parameters. Per delivery
+([`src/ephemeral.ts`](src/ephemeral.ts)), failing closed, every refusal an answer (`ok: false`):
 
 1. Every `action: "service:action:execute"` is this route's, whatever its slug: none reaches the durable route or bash.
-   A worker without `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` answers `LINK_ROLE_NOT_CONFIGURED` without a call.
-2. An execution id is taken in this process before the first await (`ALREADY_TAKEN` for a second delivery).
-3. `GET /link/{id}/action/{id}/execution/{executionId}`: `running` (`EXECUTION_NOT_RUNNING`), of this action, run by the
-   user the delivery names (`EXECUTION_MISMATCH`), and its `parameters_digest` is the sha256 of the delivered
-   parameters' canonical JSON ([`src/digest.ts`](src/digest.ts), `safe-stable-stringify` as service-api;
-   `PARAMETERS_MISMATCH`). The parameters come from the delivery because service-api may hide them from this
-   worker's reads; the digest is what binds them to what the creator asked for.
-4. The action: this link's, `execution_mode: ephemeral` (`ACTION_NOT_EPHEMERAL`), created by the executor
-   (`NOT_ACTION_CREATOR`); its specification one of the five reads of the link specification (`NOT_A_BROWSER_ACTION`);
-   the link open (`LINK_NOT_READY`); the parameters valid without `reply_key`, and the execution's reply key usable
-   (`BAD_REQUEST`).
-5. `/authz`, the link's role and the operation, exactly as for a durable action (below).
+   A worker without `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` answers `LINK_ROLE_NOT_CONFIGURED` without a call. A delivery
+   without a valid action id, link id, `requested_by` or `parameters_digest` answers `BAD_REQUEST` without a call.
+2. An action id is taken in this process before the first await (`ALREADY_TAKEN` for a second delivery).
+3. `GET /link/{id}/action/{id}`: this link's (`NOT_A_BROWSER_ACTION`), `in_progress` (`ACTION_NOT_IN_PROGRESS`),
+   created by `requested_by` (`NOT_ACTION_CREATOR`), and the sha256 of the canonical JSON of its parameters, exactly as
+   that read returns them, is `parameters_digest` ([`src/digest.ts`](src/digest.ts), `safe-stable-stringify` as
+   service-api; `PARAMETERS_MISMATCH`).
+4. Its specification, by id among the link specification's: one of the four reads (`NOT_A_BROWSER_ACTION`) whose
+   annotations say `execution: ephemeral` (`ACTION_NOT_EPHEMERAL`; a cached copy that does not is read again). The
+   action moved to `in_progress` no longer ago than the specification's `timeout_ms` (25 s without one) plus 5 s for
+   clock differences (`ACTION_EXPIRED`): an execution service-api stopped waiting for is never served. The link is
+   open (`LINK_NOT_READY`).
+5. The parameters follow the action's rules, `reply_key` included (`BAD_REQUEST`); then `/authz`, the link's role and
+   the operation, exactly as for a durable action (below).
 
-The answer is sealed to the execution's reply key (seal v1, bound to the action id: a fresh key per execution keeps
-executions apart). `code` is always `^[A-Z][A-Z0-9_]{0,63}$`, what service-api records on the execution: the worker's
-own codes as they are, an AWS error name in upper snake case (`NoSuchKey` → `NO_SUCH_KEY`; the original is in the
-sealed details). A refusal before the reply key is known to be usable carries the code alone. Nothing is PATCHed:
-the execution row (who, when, status, code) is service-api's. The deletes stay durable (their outcome is kept on the
-action), and a durable delivery of an ephemeral action is left alone (`ACTION_IS_EPHEMERAL`).
+A refusal in steps 1 to 4 carries the code alone. From step 5 on, the answer, or a failure's details, is sealed to the
+action's own `reply_key` as service-api returns it, never to a key the delivery carries (seal v1, bound to the action
+id). `code` is always `^[A-Z][A-Z0-9_]{0,63}$`: the worker's own codes as they are, an AWS error name in upper snake
+case (`NoSuchKey` → `NO_SUCH_KEY`; the original is in the sealed details). Nothing is PATCHed and nothing is written to
+`results`: service-api ends the action `success` or `failed` from the answer.
 
-The agent channel opts in with `service_ephemeral` in its sources (`NP_AGENT_SOURCES`, default
-`service,telemetry,service_ephemeral`). Needs main-service-api's ephemeral link actions and notifications-api's
-`service_ephemeral` source; until both are deployed the five specifications must not be registered with `execution`.
+`presign-upload` signs a write and stays durable, like the deletes. The durable route leaves an action of an ephemeral
+specification alone (`ACTION_IS_EPHEMERAL`). The channel is the package's usual one (source `service`). The four
+specifications need a service-api that accepts the `execution` and `timeout_ms` annotations and
+`POST /link/{id}/action/{id}/execute`.
 
 ## The browser-action route: the S3 browser
 
 A developer browses the S3 buckets linked to their application from the S3 explorer UI plugin. Every operation is a
-custom action of the link (the five reads are ephemeral, see above: this route runs them only for an action created
-before their specifications were), declared by the service in
+custom action of the link (the four reads are ephemeral, see above: this route runs them only when their specification
+is not), declared by the service in
 [`aws-s3-bucket/specs/links/connect/actions/`](../aws-s3-bucket/specs/links/connect/actions) (`custom`, `parallelize: true`,
 `retryable: false`):
 
@@ -142,11 +146,16 @@ one, so its parameters, service, bucket and user are never used.
    is an approval still holding it) and of that link (service-api reads an action by its id alone); `GET /link/{link}`
    without secret attributes; the action's `specification_id` must be the link specification's own action
    specification of one of the seven slugs (`GET /link_specification/{id}/action_specification`, cached for an hour and
-   read again fresh when the id is not there); the link `active` or `updating`; the parameters valid (protocol.ts),
-   with a usable `reply_key` for a read (43 canonical base64url characters, not a low-order point); `created_by` set.
+   read again fresh when the id is not there), and not an ephemeral one (`ACTION_IS_EPHEMERAL`); the link `active` or
+   `updating`; the parameters valid (protocol.ts), with a usable `reply_key` for a read (43 canonical base64url
+   characters, not a low-order point); `created_by` set.
+   **At most once:** the action has no `results` yet (`ACTION_ALREADY_RUN` otherwise, and the action is left as it
+   is). Every run leaves its claim or its refusal there and service-api merges results key by key, so an action someone
+   PATCHed back to `pending` after it ran, or after it was refused, is never run again.
    A parameter refusal (`BAD_REQUEST`) or no creator (`LINK_ACCESS_DENIED`) fails the action at once with
    `results.error.code` only, unclaimed: any run would refuse it the same way. Anything else (`ACTION_NOT_PENDING`,
-   `NOT_A_BROWSER_ACTION`, `LINK_NOT_READY`, a service-api read that failed) leaves the action alone (`ignored`).
+   `NOT_A_BROWSER_ACTION`, `ACTION_IS_EPHEMERAL`, `LINK_NOT_READY`, `ACTION_ALREADY_RUN`, a service-api read that failed)
+   leaves the action alone (`ignored`).
 4. **Claim.** `PATCH {status: in_progress, results: {claim: <uuid>}}`. The deletes (`delete-object`, `delete-folder`) also read the action `pending`
    right before that PATCH and, after 1 s, read it back: one runs only if its token is the one stored (as
    run-statement does in the query browser). The reads skip the settle: a duplicate read is harmless.
@@ -187,6 +196,8 @@ result. The worker's log names action ids, slugs and codes, and a message only f
 | `BAD_REQUEST` | 400 | invalid parameters or reply key (failed unclaimed, code only) |
 | `ACTION_NOT_PENDING`, `NOT_A_BROWSER_ACTION`, `ALREADY_TAKEN`, `CLAIM_LOST`, `LINK_ROLE_NOT_CONFIGURED` (no account) | | the action is left alone (`ignored`) |
 | `LINK_ACCESS_DENIED` | 403 | the creator lacks the link's permission, or the action names no creator |
+| `ACTION_ALREADY_RUN` | 409 | the action already has results: it ran or was refused before, and was set back to `pending` (left alone as it is) |
+| `ACTION_IS_EPHEMERAL` | 409 | the action's specification is ephemeral: it runs only through its execute call (left alone) |
 | `LINK_NOT_READY` | 409 | the link is not active (left alone) or has no service (failed) |
 | `LINK_ROLE_MISSING` / `LINK_ROLE_NOT_CONFIGURED` / `LINK_ROLE_MISMATCH` / `LINK_ROLE_DENIED` | 409 / 409 / 403 / 403 | see step 7 and 9 |
 | `NOT_A_BUCKET` / `NO_BUCKET` / `NO_BUCKET_REGION` | 400 / 409 / 409 | the link's service is not an S3 bucket / has no bucket yet / has no `bucket_region` |
