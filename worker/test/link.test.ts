@@ -138,7 +138,7 @@ describe("the link's checks, before S3 is opened", () => {
     // Once per action, for the user service-api recorded, not one the notification names.
     expect(asked).toEqual([...Array(5).fill(`u-1 service:link:read ${APP_NRN}`), `u-1 service:link:read ${scopeNrn}`]);
     const other = setup();
-    await other.run("list-objects", {}, { action: { created_by: "u-7" }, notification: { created_by: "u-forged", user: { id: "u-forged" } } });
+    await other.run("list-objects", {}, { action: { created_by: "u-7" }, notification: { created_by: "u-other", user: { id: "u-other" } } });
     expect(other.asked).toEqual([`u-7 service:link:read ${APP_NRN}`]);
   });
 
@@ -248,10 +248,10 @@ describe("the link's checks, before S3 is opened", () => {
     expect(assumed).toHaveLength(0);
   });
 
-  test("the bucket never comes from the notification: a forged service, bucket or region is not read", async () => {
+  test("the bucket never comes from the notification: its service, bucket and region are not read", async () => {
     const { run, calls } = setup();
-    const forged = { service: { id: "svc-other", attributes: { bucket_name: "victim-bucket", bucket_region: "us-east-1" } }, link: { id: "lnk-1", attributes: { path_prefix: "", access_level: "read-write" } } };
-    const ran = await run("list-objects", {}, { notification: forged });
+    const notification = { service: { id: "svc-other", attributes: { bucket_name: "other-bucket", bucket_region: "us-east-1" } }, link: { id: "lnk-1", attributes: { path_prefix: "", access_level: "read-write" } } };
+    const ran = await run("list-objects", {}, { notification });
     expect(ran.data).toMatchObject({ bucket: "link-bucket", region: "sa-east-1" });
     expect(calls.at(-1)!.target).toMatchObject({ bucket: "link-bucket", region: "sa-east-1" });
     // Nor the parameters: they are the stored action's.
@@ -416,7 +416,7 @@ describe("the link's role", () => {
       const ran = await run("list-objects", {}, { linkId: ROLE_LINK_ID });
       expect(ran.error!.code).toBe(failure.name === "AccessDenied" ? "LINK_ROLE_DENIED" : failure.name);
       const output = `${JSON.stringify(ran.action)} ${JSON.stringify(ran.opened)} ${JSON.stringify(ran.outcome)} ${logs.join("\n")}`;
-      for (const leak of ["111111111111", "assumed-role", "s3-browser-worker", ...Object.values(SESSION)]) expect(output).not.toContain(leak);
+      for (const value of ["111111111111", "assumed-role", "s3-browser-worker", ...Object.values(SESSION)]) expect(output).not.toContain(value);
     }
   });
 

@@ -134,8 +134,8 @@ holds `claim` (a random token), and a failure `error.code`.
 ### Per delivery, in order (all mandatory)
 
 The notification (`{ id, action: "service:action:create" | "service:action:update", specification: { id, slug }, link:
-{ id, … }, service: {…}, parameters, … }`) only says WHICH action this is: anyone who can run an agent command can forge
-one, so its parameters, service, bucket and user are never used.
+{ id, … }, service: {…}, parameters, … }`) only says WHICH action this is: the worker reads the action, its parameters,
+the link and the service from service-api, and never uses the parameters, service, bucket or user the notification carries.
 
 1. **Not the S3 browser's worker.** Without `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` the worker answers `ignored`
    (`LINK_ROLE_NOT_CONFIGURED`) without a single call: an agent that gets one of the seven by mistake (the provisioner)
@@ -261,16 +261,6 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
   `agent:run_command` can re-point its own link's policies at another bucket. Treat `agent:run_command` on this agent
   as full control of every service and link it manages. Closing it needs the service to re-read what it acts on.
 
-### Confirmed, and to confirm
-
-- Confirmed in main-service-api source: `GET /link/:linkId/action/:id` reads the action by its id alone
-  (`ActionController.read`), the link only authorizes; `created_by` is a string; PATCH merges `results`
-  (`ActionInstanceService.update`); `parallelize: true` custom actions skip the one-at-a-time check; a custom action that
-  writes nothing no longer re-saves the link (main-service-api#426, checked in kwik by Franco).
-- Routing by `specification.slug` is how kwik-e-mart already sends the query browser's `run-statement` link action to
-  its agent; not yet verified for these seven.
-- To confirm in kwik: the agent's API key can read and PATCH the link's actions and list the link specification's action
-  specifications; the gateway's body limit for a 512 KiB sealed result.
 ## Environment
 
 | Variable | Meaning |
