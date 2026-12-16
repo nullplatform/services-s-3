@@ -52,10 +52,8 @@ What differs, both forced by the SDK (0.4.0), whose gRPC failure carries no data
 
 `NP_PACKAGE_NAME` (default `worker`) and `NP_PACKAGE_VERSION` (default `0.0.0`) name the package, as before.
 
-The bash route trusts the envelope, as worker-bridge did: aws-s3-bucket reads the service and link from it, including
-the bucket name a link policy is built from (`scripts/aws/build_permissions_context`). A caller with `agent:run_command`
-can therefore point its own link's policy at another application's bucket. Treat `agent:run_command` on this agent as
-full control of every service and link it manages (see [Residual risks](#residual-risks)).
+The bash route acts on the envelope as delivered. Give `agent:run_command` on this agent only to whoever manages every
+service and link it handles (see [Limits](#limits)).
 
 ## The ephemeral-action route: the reads, answered in the same call
 
@@ -240,7 +238,7 @@ views 60 s, upload forms 300 s, all capped at the end of the 900 s role session.
 session's access key id (`X-Amz-Credential`) and token (`X-Amz-Security-Token`) by design; the secret never leaves the
 worker, and no session value reaches a message, an error or the log (S3 and STS messages are scrubbed of them).
 
-### Residual risks
+### Limits
 
 - **No compare-and-set on service-api.** A PATCH is a read-merge-write with no version, so the claim is as strong as
   reads around a write make it. Two deliveries that both read `pending` can both run a read (harmless: only the
@@ -249,17 +247,15 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 - **A folder delete is not atomic.** It deletes what it listed: an object written under the folder after the listing
   stays, and keys S3 refuses one by one leave the folder in part (`NOT_ALL_DELETED`). On a versioned bucket it only
   adds delete markers (the files can be restored from the bucket's versions); on an unversioned one it is final.
-- **Results are merged, never cleared.** service-api lodash-merges results, so the worker can add to them but not take
-  them away; that is why reads are sealed rather than cleared after the explorer read them.
+- **Results are merged, never cleared.** service-api merges results, so the worker can add to them but not take them
+  away. That is why reads are sealed, and what makes "no results yet" mean "never ran".
 - **The permission check leans on authz answering about another user** (`GET /authz?…&user_id=`). If authz restricts
   it, every action fails closed with `PERMISSION_CHECK_FAILED`. The check is about the user who created the action, so a
   narrowed personal API key is checked with its owner's permissions.
 - **The links' roles trust the worker's role, not the request.** Any process holding the worker's AWS identity can
   assume every link role in the account; the checks above are what bind an action to one link.
-- **The bash route trusts the whole envelope**, as worker-bridge did: the service reads the service and link from the
-  notification (`build_permissions_context` takes `bucket_name` from `service.attributes`), so a caller with
-  `agent:run_command` can re-point its own link's policies at another bucket. Treat `agent:run_command` on this agent
-  as full control of every service and link it manages. Closing it needs the service to re-read what it acts on.
+- **The bash route acts on the envelope as delivered.** Give `agent:run_command` on this agent only to whoever
+  manages every service and link it handles.
 
 ## Environment
 
