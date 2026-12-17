@@ -53,7 +53,7 @@ describe("parameters (protocol.ts)", () => {
     for (const bad of ["download", "Inline", "", null, 7, true]) expect(() => read("presign-download", { key: "a.txt", disposition: bad })).toThrow(/disposition/);
   });
 
-  test("every read needs a reply key of 43 base64url characters; delete-object takes none", () => {
+  test("every durable read needs a reply key of 43 base64url characters; delete-object takes none", () => {
     for (const slug of ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"] as const) {
       const fields = { "list-objects": {}, "search-objects": { query: "a" }, "head-object": { key: "a.txt" }, "presign-download": { key: "a.txt" }, "presign-upload": { key: "a.txt", size: 1 } }[slug];
       expect(() => parseParameters(slug, fields)).toThrow(/reply_key is required/);
@@ -63,6 +63,15 @@ describe("parameters (protocol.ts)", () => {
     expect(parseParameters("delete-object", { key: "a.txt" })).toMatchObject({ action: "delete-object", key: "a.txt" });
     expect(parseParameters("delete-object", { key: "a.txt" }).reply_key).toBeUndefined();
     expect(() => parseParameters("delete-object", { key: "a.txt", reply_key: CLIENT.replyKey })).toThrow(/unexpected parameter/);
+  });
+
+  test("an ephemeral read takes no reply key among its parameters: its execute call carries it", () => {
+    for (const slug of ["list-objects", "search-objects", "head-object", "presign-download"] as const) {
+      const fields = { "list-objects": {}, "search-objects": { query: "a" }, "head-object": { key: "a.txt" }, "presign-download": { key: "a.txt" } }[slug];
+      expect(parseParameters(slug, fields, { ephemeral: true })).toMatchObject({ action: slug });
+      expect(parseParameters(slug, fields, { ephemeral: true }).reply_key).toBeUndefined();
+      expect(() => parseParameters(slug, { ...fields, reply_key: CLIENT.replyKey }, { ephemeral: true })).toThrow(/unexpected parameter/);
+    }
   });
 
   test("delete-folder takes one folder: a relative prefix ending in /, of at most 1024 bytes, and no reply key", () => {

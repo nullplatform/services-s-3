@@ -38,6 +38,11 @@ export interface Specification {
   name?: string;
 }
 
+/** A link action specification: its `annotations` say whether it runs as an ephemeral action (protocol.ts). */
+export interface ActionSpecification extends Specification {
+  annotations?: Record<string, unknown> | null;
+}
+
 /** A link's custom action as service-api serializes it (`GET /link/{id}/action/{id}`). */
 export interface LinkAction {
   id: string;
@@ -48,6 +53,8 @@ export interface LinkAction {
   results?: Record<string, unknown> | null;
   /** The user service-api recorded as the action's creator. */
   created_by?: string | null;
+  /** When service-api last changed the action: for an ephemeral one in `in_progress`, when its execution started. */
+  updated_at?: string | null;
 }
 
 /** What the worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged into what is stored. */
@@ -65,7 +72,7 @@ export interface Platform {
   /** A link action, never cached: it decides whether the request is genuine. */
   getLinkAction(linkId: string, actionId: string): Promise<LinkAction>;
   /** The action specifications of a link specification: cached like a specification, unless `fresh`. */
-  listLinkActionSpecifications(linkSpecificationId: string, options?: { fresh?: boolean }): Promise<Specification[]>;
+  listLinkActionSpecifications(linkSpecificationId: string, options?: { fresh?: boolean }): Promise<ActionSpecification[]>;
   /** Reports status, results and messages of a link action. */
   updateLinkAction(linkId: string, actionId: string, report: LinkActionReport): Promise<void>;
   /** Whether a user holds a platform action at an NRN (`GET /authz?nrn=&action=&user_id=`). Never cached. */
@@ -150,7 +157,7 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
     getLinkAction: (linkId, actionId) => fresh<LinkAction>(linkActionPath(linkId, actionId)),
     listLinkActionSpecifications: async (id, { fresh: uncached = false } = {}) => {
       const path = actionSpecificationsPath(id);
-      const page = uncached ? await fresh<{ results?: Specification[] }>(path) : await get<{ results?: Specification[] }>(path, specificationTtlMs);
+      const page = uncached ? await fresh<{ results?: ActionSpecification[] }>(path) : await get<{ results?: ActionSpecification[] }>(path, specificationTtlMs);
       if (uncached) cache.set(path, { value: page, expiresAt: now() + specificationTtlMs });
       return page.results ?? [];
     },
