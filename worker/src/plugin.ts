@@ -3,7 +3,8 @@
  *
  *   0. ephemeral-action: every `service:action:execute` delivery, the synchronous execution of an
  *      ephemeral S3 browser read (ephemeral.ts). Answered on stdout in the same call, sealed to the
- *      action's own reply key; never a PATCH, and never bash, whatever its slug.
+ *      reply key the execute call sent, once it matches the fingerprint stored on the action; never a
+ *      PATCH, and never bash, whatever its slug.
  *   1. browser-action: the S3 browser's seven custom actions of the aws-s3-bucket `connect` link
  *      (`list-objects`, `search-objects`, `head-object`, `presign-download`, `presign-upload`,
  *      `delete-object`, `delete-folder`), matched by `specification.slug` alone. Run here
