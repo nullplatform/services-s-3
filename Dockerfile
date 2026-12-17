@@ -4,10 +4,11 @@
 # controlplane agent dials it over gRPC and hands it every command: the S3 browser's seven custom
 # actions of the `connect` link are run by the worker itself, through the link's IAM role (and
 # only on a worker given S3_BROWSER_LINK_ROLE_ACCOUNT_ID); everything else runs the service's bash
-# entrypoint exactly as worker-bridge did. See worker/README.md.
+# entrypoint exactly as worker-bridge does. See worker/README.md.
 
 # ── stage 1: compile the worker (worker/) to a static musl binary ──────────
-FROM oven/bun:1-alpine AS build
+# The same bun the worker is tested with (.github/workflows/worker.yml bun-version): move both together.
+FROM oven/bun:1.4.5-alpine AS build
 WORKDIR /w
 COPY worker/package.json worker/bun.lock worker/.npmrc ./
 RUN bun install --frozen-lockfile --production
@@ -17,12 +18,12 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then t=bun-linux-arm64-musl; else t=bun-linu
     bun build --compile --target="$t" ./src/index.ts --outfile /w/worker
 
 # ── stage 2: worker-bridge's runtime, with our worker as its entrypoint ────
-# The base brings what the bash service needs and the bridge already provided: bash, jq, curl,
+# The base brings what the bash service needs, as the bridge does: bash, jq, curl,
 # ca-certificates, openssl, the np CLI on the default PATH, the libstdc++/libgcc a bun musl binary
 # links, the app user (10001) with a writable HOME, NP_AGENT_PLUGIN=np-agent-v1 and
 # ENTRYPOINT ["worker"]. Only its `worker` binary (the bridge) is replaced, by ours, which keeps
 # the bridge's behaviour for every command that is not one of the S3 browser's link actions.
-FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.7
+FROM public.ecr.aws/nullplatform/scopes/worker-bridge:2.0.9
 
 # Tooling the S3 workflows call (the bridge base stays minimal on purpose):
 # aws + gomplate from apk. bash, jq, np, base64 and curl ship in the base.
@@ -31,13 +32,13 @@ RUN apk add --no-cache aws-cli gomplate
 # OpenTofu >= 1.10 — the service inits its S3 backend with use_lockfile=true,
 # which needs tofu 1.10+. alpine only packages 1.7.x, so pull the official
 # static binary for the build arch.
-ARG TOFU_VERSION=1.13.9
+ARG TOFU_VERSION=1.13.11
 ARG TARGETARCH
 RUN curl -fsSL "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_${TARGETARCH}.tar.gz" \
       | tar -xz -C /usr/local/bin tofu \
     && tofu version
 
-# The worker in the bridge's place: the base's ENTRYPOINT ["worker"] now starts it.
+# The worker in the bridge's place: the base's ENTRYPOINT ["worker"] starts it.
 COPY --from=build /w/worker /usr/local/bin/worker
 
 # Bake the service in and point the worker at its entrypoint + service path.

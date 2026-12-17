@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.7.1](https://github.com/nullplatform/services-s-3/compare/v0.7.0...v0.7.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **deps:** bump actions/checkout from 4 to 7 ([#75](https://github.com/nullplatform/services-s-3/issues/75)) ([5805126](https://github.com/nullplatform/services-s-3/commit/580512672b38654d2ef72ddab7d0f8be58877307))
+* **deps:** bump nullplatform/scopes/worker-bridge from 2.0.7 to 2.0.9 ([#71](https://github.com/nullplatform/services-s-3/issues/71)) ([688b512](https://github.com/nullplatform/services-s-3/commit/688b5124a8ddcb74f464adedfa99f1d2c8705da8))
+* **deps:** bump oven/bun from 1.4.2-alpine to 1.4.5-alpine ([#74](https://github.com/nullplatform/services-s-3/issues/74)) ([63484c9](https://github.com/nullplatform/services-s-3/commit/63484c982ee8cbdc68f8df9230ff129f2f4d2ca5))
+
+## [0.7.0](https://github.com/nullplatform/services-s-3/compare/v0.6.2...v0.7.0) (2026-12-10)
+
+
+### Features
+
+* s3 browser worker and aws-s3-bucket link roles ([#62](https://github.com/nullplatform/services-s-3/issues/62)) ([c39e2b3](https://github.com/nullplatform/services-s-3/commit/c39e2b32a11ab03930dc554aeed72b0e82127988))
+
+## [0.6.2](https://github.com/nullplatform/services-s-3/compare/v0.6.1...v0.6.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update dependency opentofu/opentofu to v1.13.11 ([#69](https://github.com/nullplatform/services-s-3/issues/69)) ([7c113cc](https://github.com/nullplatform/services-s-3/commit/7c113ccf6702f73119285496b7f8fadeb8f15c2a))
+
 ## [0.6.1](https://github.com/nullplatform/services-s-3/compare/v0.6.0...v0.6.1) (2026-11-16)
 
 

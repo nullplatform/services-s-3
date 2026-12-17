@@ -27,8 +27,8 @@ SERVICE_ATTRS=$(echo "$CONTEXT" | jq -r '(.service.attributes // {}) * (.paramet
 
 BUCKET_NAME_SUFFIX=$(echo "$SERVICE_ATTRS"  | jq -r '.bucket_name_suffix // ""')
 # CRITICAL: jq's // also replaces false, so versioning and public_access_block are always on,
-# whatever the attribute says. Existing buckets were deployed that way; honoring a stored false
-# would suspend versioning and remove the public access block on their next update.
+# whatever the attribute says. Honoring a stored false would suspend versioning and remove the
+# public access block of a bucket on its next update.
 VERSIONING=$(echo "$SERVICE_ATTRS"          | jq -r '.versioning          // true')
 ENCRYPTION=$(echo "$SERVICE_ATTRS"          | jq -r '.encryption          // "AES256"')
 PUBLIC_ACCESS_BLOCK=$(echo "$SERVICE_ATTRS" | jq -r '.public_access_block // true')
@@ -58,7 +58,7 @@ else
   # Names ending in -logs belong to access logs buckets (<bucket_name>-logs, see
   # deployment/main.tf); a data bucket with one could be another service's logs bucket.
   # Checked only when the service is created: a bucket that already exists keeps its
-  # name, so updating, linking or deleting a service created before this rule still works.
+  # name, so updating, linking or deleting an existing service whose name ends in -logs still works.
   if [ "${ACTION_SOURCE:-}" = "service" ] && [ "${SERVICE_ACTION_TYPE:-}" = "create" ] \
     && [[ "$BUCKET_NAME" == *-logs ]]; then
     echo "ERROR: bucket name ${BUCKET_NAME} ends in -logs, which is reserved for access logs buckets. Choose a bucket_name_suffix that is not \"logs\" and does not end in \"-logs\"." >&2

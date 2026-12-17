@@ -9,7 +9,7 @@ import { type BrowserActionHandler, type BrowserOutcome, createBrowserActionHand
 import { parametersDigest } from "../src/digest";
 import { type EphemeralActionHandler, type EphemeralAnswer, EXECUTE_ACTION, createEphemeralActionHandler } from "../src/ephemeral";
 import type { HandlerConfig } from "../src/handler";
-import { type ActionSpecification, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
+import { type ActionSpecification, DEFAULT_SPECIFICATIONS, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
 import { EPHEMERAL_ACTIONS, SEALED_ACTIONS, isBrowserAction } from "../src/protocol";
 import { type AssumeRole, type AssumeRoleRequest, linkRoleArn, linkRoleName } from "../src/role";
 import type { ObjectStore, StaticCredentials, Target } from "../src/s3";
@@ -334,7 +334,7 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
   const warnings: string[] = [];
   const logs: string[] = [];
   const assumeRole: AssumeRole = async (request) => (assumed.push(request), sts(request));
-  const config: HandlerConfig = { specifications: ["aws-s3-bucket*"], allowWrites, uploadMaxBytes, linkRole, warn: (text) => void warnings.push(text) };
+  const config: HandlerConfig = { specifications: [...DEFAULT_SPECIFICATIONS], allowWrites, uploadMaxBytes, linkRole, warn: (text) => void warnings.push(text) };
   const handler: BrowserActionHandler = createBrowserActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), claimSettleMs: 0, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
   const ephemeral: EphemeralActionHandler = createEphemeralActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), now, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
 

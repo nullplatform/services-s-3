@@ -6,7 +6,7 @@ import { type PluginTestClient, startPluginProcess } from "@nullplatform/plugin/
 
 // The worker as the agent runs it: src/index.ts started with the agent's cookie, driven over its
 // gRPC protocol, the bash entrypoint a fixture. The results are compared with what worker-bridge
-// v2.0.7 answered for the same runs (its execute() result through @nullplatform/plugin 0.0.4's
+// v2.0.7 answers for the same runs (its execute() result through @nullplatform/plugin 0.0.4's
 // gRPC server): data `{ exitCode, stdout, stderr }`, error "", exit_code 0, error_code "", and
 // nothing streamed.
 
@@ -57,7 +57,7 @@ describe("over the agent's gRPC protocol", () => {
       errorCode: "",
       exitCode: 0,
     });
-    // Started, then the result: nothing streamed, as the bridge streamed nothing.
+    // Started, then the result: nothing streamed, as the bridge streams nothing.
     expect(response.events.map((event) => Object.keys(event).find((key) => event[key as keyof typeof event]))).toEqual(["started", "result"]);
   });
 
@@ -79,7 +79,7 @@ describe("over the agent's gRPC protocol", () => {
     expect(ran()).toBe(before);
   });
 
-  test("the old agent-identity and catalog shapes go to bash, never to S3", async () => {
+  test("a bare list-objects command and catalog actions go to bash, never to S3", async () => {
     const before = ran();
     for (const document of [
       { action: "list-objects", service_id: "svc-1" },

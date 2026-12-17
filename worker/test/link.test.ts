@@ -36,7 +36,7 @@ describe("parameters (protocol.ts)", () => {
 
   test("only the declared parameters; keys and prefixes relative, keys never a folder", () => {
     expect(read("list-objects", { prefix: "docs/" })).toMatchObject({ action: "list-objects", prefix: "docs/", limit: 200 });
-    expect(() => read("list-objects", { bucket: "evil" })).toThrow(/unexpected parameter/);
+    expect(() => read("list-objects", { bucket: "other" })).toThrow(/unexpected parameter/);
     // The link is the action's own: a link_id parameter is not a thing any more.
     expect(() => read("list-objects", { link_id: "lnk-2" })).toThrow(/unexpected parameter/);
     expect(() => read("head-object", { key: "a", prefix: "x/" })).toThrow(/unexpected parameter/);
@@ -266,7 +266,7 @@ describe("the link's checks, before S3 is opened", () => {
     // Nor the parameters: they are the stored action's.
     const other = setup();
     const id = other.create("list-objects", { prefix: "docs/" });
-    const outcome = await other.handler({ id, specification: { slug: "list-objects" }, link: { id: "lnk-1" }, parameters: { prefix: "secrets/", reply_key: CLIENT.replyKey } });
+    const outcome = await other.handler({ id, specification: { slug: "list-objects" }, link: { id: "lnk-1" }, parameters: { prefix: "other/", reply_key: CLIENT.replyKey } });
     expect(outcome.status).toBe("success");
     expect(other.calls.at(-1)!.arg).toBe("docs/");
   });
@@ -286,7 +286,7 @@ describe("the link's checks, before S3 is opened", () => {
       ["list-objects", { prefix: "uploads" }],
       ["list-objects", { prefix: "other/" }],
       // A sibling that only starts with the same text, as the link's IAM policy reads it too (permissions/locals.tf).
-      ["list-objects", { prefix: "uploads-secrets/" }],
+      ["list-objects", { prefix: "uploads-b/" }],
       ["search-objects", { prefix: "other/", query: "a" }],
       ["search-objects", { prefix: "upload", query: "a" }],
       ["head-object", { key: "other/a.txt" }],
@@ -369,7 +369,7 @@ describe("the link's role", () => {
   });
 
   test("LINK_ROLE_NOT_CONFIGURED: an account that is set but invalid, or an invalid partition, fails the action", async () => {
-    for (const linkRole of [{ accountId: "12345" }, { accountId: "1234567890123" }, { accountId: "12345678901a" }, { accountId: ROLE_ACCOUNT, partition: "evil:arn" }]) {
+    for (const linkRole of [{ accountId: "12345" }, { accountId: "1234567890123" }, { accountId: "12345678901a" }, { accountId: ROLE_ACCOUNT, partition: "x:arn" }]) {
       const { run, calls, assumed } = roleSetup(undefined, { linkRole });
       const ran = await run("list-objects", {}, { linkId: ROLE_LINK_ID });
       expect(ran.error).toMatchObject({ status: 409, code: "LINK_ROLE_NOT_CONFIGURED" });

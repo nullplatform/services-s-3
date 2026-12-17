@@ -71,8 +71,7 @@ variable "path_prefix" {
 
   # The prefix ends up inside the policy's resource ARN and s3:prefix condition, where * and ?
   # are wildcards and ${...} is a policy variable. Only those and control characters are
-  # rejected: any other key character (= + , @ : ~ space ...) stays literal, so links created
-  # before this rule keep updating.
+  # rejected: any other key character (= + , @ : ~ space ...) stays literal and is accepted.
   validation {
     condition     = can(regex("^[^*?$\\x00-\\x1f\\x7f]{0,512}$", var.path_prefix))
     error_message = "path_prefix may not contain *, ?, $ or control characters, and is at most 512 characters"

@@ -24,7 +24,7 @@
  *      alone (`ignored`), except refusals any run would make the same way (BAD_REQUEST,
  *      LINK_ACCESS_DENIED for no creator), which fail the action with their code only.
  *   d. claim: PATCH `in_progress` with a random claim token. The deletes also let the claim
- *      settle and read it back, as run-statement does (a duplicate delete is not harmless); a
+ *      settle and read it back (a duplicate delete is not harmless); a
  *      duplicate read is, so the reads skip that.
  *   e. `/authz`: the creator holds LINK_PERMISSION[slug] at the link's NRN (service-api lets anyone
  *      with `service:action:create` on the link create the action).
@@ -183,8 +183,8 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
   }
 
   /**
-   * A delete's claim, as run-statement's (statement.ts claim()): read `pending` right before the
-   * PATCH, then, once it settled, read back: only the run whose token is stored runs. service-api has
+   * A delete's claim: read `pending` right before the PATCH, then, once it settled, read back: only
+   * the run whose token is stored runs. service-api has
    * no conditional update, so two runs that both read `pending` before either PATCH lands, one of them
    * reading its own token back before the other's PATCH lands, can still both run; closing that needs
    * a compare-and-set on service-api. A second delete of the same key or folder is what that window

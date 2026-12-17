@@ -63,7 +63,7 @@
           "type": "boolean",
           "title": "Access Logs",
           "default": false,
-          "description": "Record every request to the bucket: who made it (IAM user or role, including role sessions such as s3-browser-<execution id> from role links), what it did and to which object, when, and the result. Logs go to a separate <bucket name>-logs bucket, arrive with a delay of minutes to hours, and expire after 90 days. Turning it off deletes the logs bucket and its logs, whatever Force Destroy says.",
+          "description": "Record every request to the bucket: who made it (IAM user or role, including role sessions such as s3-browser-<action id> from the S3 browser), what it did and to which object, when, and the result. Logs go to a separate <bucket name>-logs bucket, arrive with a delay of minutes to hours, and expire after 90 days. Turning it off deletes the logs bucket and its logs, whatever Force Destroy says.",
           "editableOn": ["create", "update"],
           "order": 6
         },

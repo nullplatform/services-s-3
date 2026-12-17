@@ -258,7 +258,7 @@ describe("S3 store, downloads and deletes", () => {
     expect(await s3.presign(target, "docs/a.html", "inline")).toEqual({ key: "docs/a.html", url: "https://example.invalid/signed", expires_at: "2026-01-01T00:01:00.000Z" });
     expect(asked.at(-1)).toEqual({ input: { Bucket: "b", Key: "docs/a.html", ResponseContentDisposition: "inline", ResponseContentType: "text/plain; charset=utf-8" }, expiresIn: 60 });
 
-    // The attachment link: five minutes (it was fifteen) and a filename.
+    // The attachment link: five minutes and a filename.
     expect((await s3.presign(target, "docs/a.html")).expires_at).toBe("2026-01-01T00:05:00.000Z");
     expect(asked.at(-1)).toEqual({ input: { Bucket: "b", Key: "docs/a.html", ResponseContentDisposition: 'attachment; filename="a.html"' }, expiresIn: 300 });
     await s3.presign(target, "docs/a.html", "attachment");

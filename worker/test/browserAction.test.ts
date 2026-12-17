@@ -271,7 +271,7 @@ describe("the claim, the run and the report", () => {
   });
 });
 
-describe("delete-object (ported from tests/delete_object_test.sh)", () => {
+describe("delete-object", () => {
   const writer = (link = baseLink({ attributes: { access_level: "read-write", path_prefix: "uploads" } }), options: Parameters<typeof setup>[1] = {}) => setup({ "lnk-1": link }, { allowWrites: true, ...options });
 
   test("end to end: a settled claim, the write permission, the link's role, one S3 delete, the result in clear", async () => {
