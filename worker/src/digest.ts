@@ -13,3 +13,12 @@ export function parametersDigest(parameters: unknown): string {
     .update(stringify(parameters ?? {}) ?? "")
     .digest("hex");
 }
+
+/**
+ * The fingerprint service-api stores on an ephemeral action when it moves it to `in_progress`
+ * (`results.reply_key_sha256`): sha256, in lowercase hex, of the UTF-8 text of the `reply_key` the
+ * execute call carried, exactly as received (the 43 characters, not the 32 bytes they decode to).
+ */
+export function replyKeyFingerprint(replyKey: string): string {
+  return createHash("sha256").update(replyKey, "utf8").digest("hex");
+}

@@ -1,15 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { parametersDigest } from "../src/digest";
+import { createHash } from "node:crypto";
+import { parametersDigest, replyKeyFingerprint } from "../src/digest";
 import { CLOCK_SKEW_MS, EXECUTE_ACTION, EXECUTION_TIMEOUT_MAX_MS, executionTimeoutOf, isEphemeralPayload, wireCode } from "../src/ephemeral";
 import { LINK_PERMISSION } from "../src/handler";
 import { BROWSER_ACTIONS, EPHEMERAL_ACTIONS } from "../src/protocol";
 import { StoreError } from "../src/s3";
 import { createReplyKey, openSealed } from "../src/seal";
-import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, type SetupOptions, baseLink, ephemeralSpecifications, notificationOf, openAnswer, recordingStore, roleLink, setup } from "./support";
+import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, type SetupOptions, baseLink, ephemeralSpecifications, executionOf, fingerprintOf, notificationOf, openAnswer, recordingStore, roleLink, setup } from "./support";
 
-// The S3 browser's reads as ephemeral link actions (ephemeral.ts): service-api moves the action to
-// in_progress and delivers its identifiers synchronously; the worker reads the action back, runs it
-// and answers on stdout, sealed to the action's own reply key, without ever writing to the action.
+// The S3 browser's reads as ephemeral link actions (ephemeral.ts): the execute call carries a reply
+// key, and service-api moves the action to in_progress with that key's fingerprint and delivers its
+// identifiers and the key synchronously; the worker reads the action back, checks the key is the one
+// bound to it, runs it and answers on stdout, sealed to that key, without ever writing to the action.
 
 const READS = ["list-objects", "search-objects", "head-object", "presign-download"] as const;
 const PARAMETERS: Record<string, Record<string, unknown>> = {
@@ -29,7 +31,7 @@ const OTHER = createReplyKey(Buffer.alloc(32, 0x22));
 const ephemeralSetup = (links?: Parameters<typeof setup>[0], options: SetupOptions = {}) => setup(links, { specifications: ephemeralSpecifications, ...options });
 
 describe("an execution the worker runs", () => {
-  test("each of the four reads answers ok with its data sealed to the action's reply key, and never writes to the action", async () => {
+  test("each of the four reads answers ok with its data sealed to the execute call's reply key, and never writes to the action", async () => {
     expect([...EPHEMERAL_ACTIONS].sort()).toEqual([...READS].sort());
     for (const slug of READS) {
       const env = ephemeralSetup();
@@ -40,6 +42,9 @@ describe("an execution the worker runs", () => {
       expect(env.calls.map((call) => call.op)).toEqual([OPERATION[slug]!]);
       expect(env.updates).toEqual([]);
       expect(env.actions.get(ran.id)!.status).toBe("in_progress");
+      // The parameters hold no reply key; the results only the fingerprint service-api stored.
+      expect(env.actions.get(ran.id)!.parameters).toEqual(PARAMETERS[slug]!);
+      expect(env.actions.get(ran.id)!.results).toEqual({ reply_key_sha256: fingerprintOf(CLIENT.replyKey) });
       // The action is read first: the proof the delivery is genuine, before anything else.
       expect(env.seen[0]).toBe(`action ${ran.id}`);
       expect(env.asked).toEqual([`u-1 ${LINK_PERMISSION[slug]} ${APP_NRN}`]);
@@ -71,23 +76,40 @@ describe("an execution the worker runs", () => {
   });
 });
 
-describe("the answer is sealed to the action's own reply key", () => {
-  const keys = { reply_key: OTHER.replyKey, parameters: { prefix: "docs/", reply_key: OTHER.replyKey }, execution: { reply_key: OTHER.replyKey } };
+describe("the answer is sealed to the reply key bound to the action", () => {
+  test("it opens with the private half of the key the execute call carried, and with no other", async () => {
+    for (const keyPair of [CLIENT, OTHER]) {
+      const env = ephemeralSetup();
+      const ran = await env.execute("list-objects", { prefix: "docs/" }, { keyPair });
+      expect(ran.answer.ok).toBe(true);
+      expect(ran.opened).toMatchObject({ ok: true, data: { prefix: "docs/" } });
+      const other = keyPair === CLIENT ? OTHER : CLIENT;
+      expect(() => openSealed(ran.answer.sealed!, other.privateKey, ran.id)).toThrow();
+    }
+  });
 
-  test("a key in the delivery is never used: the answer opens with the key stored on the action, and with no other", async () => {
+  test("so is a failure's: its details open only with that key", async () => {
+    const env = ephemeralSetup(undefined, { grants: () => false });
+    const ran = await env.execute("list-objects", { prefix: "docs/" }, { keyPair: OTHER });
+    expect(ran.answer.code).toBe("LINK_ACCESS_DENIED");
+    expect(ran.error?.code).toBe("LINK_ACCESS_DENIED");
+    expect(() => openSealed(ran.answer.sealed!, CLIENT.privateKey, ran.id)).toThrow();
+  });
+
+  test("a key anywhere else in the delivery is never used", async () => {
     const env = ephemeralSetup();
-    const ran = await env.execute("list-objects", { prefix: "docs/" }, { notification: keys });
+    const ran = await env.execute("list-objects", { prefix: "docs/" }, { notification: { parameters: { prefix: "docs/", reply_key: OTHER.replyKey }, execution: { reply_key: OTHER.replyKey } } });
     expect(ran.answer.ok).toBe(true);
-    expect(ran.opened).toMatchObject({ ok: true, data: { prefix: "docs/" } });
     expect(() => openSealed(ran.answer.sealed!, OTHER.privateKey, ran.id)).toThrow();
   });
 
-  test("so is a failure's: its details open only with the action's key", async () => {
-    const env = ephemeralSetup(undefined, { grants: () => false });
-    const ran = await env.execute("list-objects", { prefix: "docs/" }, { notification: keys });
-    expect(ran.answer.code).toBe("LINK_ACCESS_DENIED");
-    expect(ran.error?.code).toBe("LINK_ACCESS_DENIED");
-    expect(() => openSealed(ran.answer.sealed!, OTHER.privateKey, ran.id)).toThrow();
+  test("a reply key among the stored parameters is refused: an ephemeral read's parameters hold none", async () => {
+    const env = ephemeralSetup();
+    const ran = await env.execute("list-objects", { prefix: "docs/", reply_key: OTHER.replyKey });
+    expect(ran.answer.code).toBe("BAD_REQUEST");
+    expect(ran.error?.message).toContain("reply_key");
+    expect(env.calls).toEqual([]);
+    expect(env.asked).toEqual([]);
   });
 
   test("the seal is bound to the action id: it does not open as another action's answer", async () => {
@@ -133,8 +155,8 @@ describe("refusals: the code alone before the action is verified; no S3 call, no
 
   test("parameters other than the ones the execution was started for never run", async () => {
     for (const [name, options] of [
-      ["the stored parameters changed", { action: { parameters: { key: "docs/b.txt", reply_key: CLIENT.replyKey } } }],
-      ["another digest", { notification: { parameters_digest: parametersDigest({ key: "docs/b.txt", reply_key: CLIENT.replyKey }) } }],
+      ["the stored parameters changed", { action: { parameters: { key: "docs/b.txt" } } }],
+      ["another digest", { notification: { parameters_digest: parametersDigest({ key: "docs/b.txt" }) } }],
       ["parameters in the delivery", { notification: { parameters: { key: "docs/b.txt" }, parameters_digest: parametersDigest({ key: "docs/b.txt" }) } }],
     ] as const) {
       const env = ephemeralSetup();
@@ -198,12 +220,36 @@ describe("refusals: the code alone before the action is verified; no S3 call, no
     }
   });
 
-  test("an action whose reply key is missing or unusable: refused with the code alone, nothing to seal to", async () => {
-    for (const reply_key of [undefined, "short", "A".repeat(43)]) {
+  test("a reply key other than the one bound to the action: REPLY_KEY_MISMATCH, the code alone, before the link, authz or S3", async () => {
+    const bytes = Buffer.from(CLIENT.replyKey, "base64url");
+    const cases: Array<[string, Parameters<ReturnType<typeof setup>["execute"]>[2]]> = [
+      ["the delivery carries another key", { notification: { reply_key: OTHER.replyKey } }],
+      ["the action is bound to another key", { action: { results: { reply_key_sha256: fingerprintOf(OTHER.replyKey) } } }],
+      ["results without a fingerprint", { action: { results: {} } }],
+      ["no results at all", { action: { results: null } }],
+      ["a fingerprint in upper case", { action: { results: { reply_key_sha256: fingerprintOf(CLIENT.replyKey).toUpperCase() } } }],
+      ["the sha256 of the key's bytes, not of its text", { action: { results: { reply_key_sha256: createHash("sha256").update(bytes).digest("hex") } } }],
+      ["the key itself instead of its fingerprint", { action: { results: { reply_key_sha256: CLIENT.replyKey } } }],
+      ["a fingerprint that is not a string", { action: { results: { reply_key_sha256: 7 } } }],
+    ];
+    for (const [name, options] of cases) {
       const env = ephemeralSetup();
-      const parameters = reply_key === undefined ? { prefix: "docs/" } : { prefix: "docs/", reply_key };
-      const ran = await refused(env, "list-objects", { replyKey: false }, parameters);
-      expect([reply_key, ran.answer]).toEqual([reply_key, { ok: false, code: "BAD_REQUEST" }]);
+      const ran = await refused(env, "list-objects", options);
+      expect([name, ran.answer]).toEqual([name, { ok: false, code: "REPLY_KEY_MISMATCH" }]);
+      expect([name, env.seen, env.asked, env.assumed]).toEqual([name, [`action ${ran.id}`], [], []]);
+    }
+  });
+
+  test("a reply key of the right form that no answer can be sealed to: BAD_REQUEST, the code alone", async () => {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    // The last character of 32 bytes in base64url carries 4 bits and two zero bits: the next character sets one of those.
+    const nonCanonical = `${CLIENT.replyKey.slice(0, -1)}${alphabet[alphabet.indexOf(CLIENT.replyKey.at(-1)!) + 1]}`;
+    // A low-order point, and a spelling that is not the canonical one of its 32 bytes.
+    for (const replyKey of ["A".repeat(43), nonCanonical]) {
+      const env = ephemeralSetup();
+      const ran = await refused(env, "list-objects", { keyPair: { privateKey: CLIENT.privateKey, replyKey } });
+      expect([replyKey, ran.answer]).toEqual([replyKey, { ok: false, code: "BAD_REQUEST" }]);
+      expect(env.asked).toEqual([]);
     }
   });
 
@@ -231,10 +277,10 @@ describe("refusals: the code alone before the action is verified; no S3 call, no
     }
   });
 
-  test("a delivery with no valid action id, link id, requester or parameters digest is refused without a call", async () => {
+  test("a delivery with no valid action id, link id, requester, parameters digest or reply key is refused without a call", async () => {
     const env = ephemeralSetup();
     const { payload } = env.startExecution("list-objects", {});
-    for (const broken of [{ id: "../x" }, { id: undefined }, { link: { id: 7 } }, { link: undefined }, { requested_by: undefined }, { requested_by: "" }, { requested_by: 7 }, { parameters_digest: undefined }, { parameters_digest: "abc" }, { parameters_digest: "A".repeat(64) }]) {
+    for (const broken of [{ id: "../x" }, { id: undefined }, { link: { id: 7 } }, { link: undefined }, { requested_by: undefined }, { requested_by: "" }, { requested_by: 7 }, { parameters_digest: undefined }, { parameters_digest: "abc" }, { parameters_digest: "A".repeat(64) }, { reply_key: undefined }, { reply_key: "" }, { reply_key: "short" }, { reply_key: `${CLIENT.replyKey}=` }, { reply_key: CLIENT.replyKey.replace(/.$/, "/") }, { reply_key: 7 }]) {
       expect([broken, await env.ephemeral({ ...payload, ...broken })]).toEqual([broken, { ok: false, code: "BAD_REQUEST" }]);
     }
     expect(env.seen).toEqual([]);
@@ -246,6 +292,20 @@ describe("refusals: the code alone before the action is verified; no S3 call, no
     const [first, second] = await Promise.all([env.ephemeral(payload), env.ephemeral(payload)]);
     expect([first.ok, second]).toEqual([true, { ok: false, code: "ALREADY_TAKEN" }]);
     expect(env.calls).toHaveLength(1);
+  });
+
+  test("a second execute: refused once the action is no longer in_progress, and with another key while it still is", async () => {
+    const env = ephemeralSetup();
+    const { id, payload } = env.startExecution("list-objects", {});
+    expect((await env.ephemeral(payload)).ok).toBe(true);
+    // Another tab's key for the same action: service-api kept the first execute's fingerprint.
+    const again = executionOf(id, "list-objects", "lnk-1", {}, { reply_key: OTHER.replyKey });
+    expect(await env.ephemeral(again)).toEqual({ ok: false, code: "REPLY_KEY_MISMATCH" });
+    // service-api ended the action from the first answer.
+    env.actions.set(id, { ...env.actions.get(id)!, status: "success" });
+    for (const delivery of [payload, again]) expect(await env.ephemeral(delivery)).toEqual({ ok: false, code: "ACTION_NOT_IN_PROGRESS" });
+    expect(env.calls).toHaveLength(1);
+    expect(env.updates).toEqual([]);
   });
 });
 
@@ -291,10 +351,11 @@ describe("what leaves the worker", () => {
     const answers: string[] = [];
     for (const slug of READS) answers.push(JSON.stringify(await env.execute(slug, PARAMETERS[slug])));
     answers.push(JSON.stringify(await env.execute("list-objects", { prefix: "/bad" })));
-    answers.push(JSON.stringify(await env.execute("list-objects", { prefix: "docs/" }, { action: { parameters: { prefix: "other/", reply_key: CLIENT.replyKey } } })));
+    answers.push(JSON.stringify(await env.execute("list-objects", { prefix: "docs/" }, { action: { parameters: { prefix: "other/" } } })));
+    answers.push(JSON.stringify(await env.execute("list-objects", { prefix: "docs/" }, { notification: { reply_key: OTHER.replyKey } })));
     const log = env.logs.join("\n");
     expect(log).toContain("[s3-browser]");
-    for (const word of ["docs/", "other/", "report", "a.txt", "link-bucket", "/bad", CLIENT.replyKey, "https://"]) expect(log).not.toContain(word);
+    for (const word of ["docs/", "other/", "report", "a.txt", "link-bucket", "/bad", CLIENT.replyKey, OTHER.replyKey, fingerprintOf(CLIENT.replyKey), "https://"]) expect(log).not.toContain(word);
     for (const text of [log, ...answers]) for (const value of [SECRET, KEY_ID, ...Object.values(SESSION)]) expect(text).not.toContain(value);
   });
 
@@ -306,6 +367,15 @@ describe("what leaves the worker", () => {
     expect(env.actions.get(id)!.status).toBe("pending");
     expect(env.updates).toEqual([]);
     expect(env.calls).toEqual([]);
+  });
+
+  test("a read whose specification is not ephemeral stays durable: sealed to the reply key among its parameters", async () => {
+    const env = setup();
+    const id = env.create("list-objects", { prefix: "docs/", reply_key: OTHER.replyKey }, { replyKey: false });
+    expect(await env.handler(notificationOf(id, "list-objects", "lnk-1", {}))).toMatchObject({ status: "success" });
+    const sealed = env.actions.get(id)!.results!.sealed as Parameters<typeof openSealed>[0];
+    expect(openSealed(sealed, OTHER.privateKey, id)).toMatchObject({ ok: true, data: { prefix: "docs/" } });
+    expect(() => openSealed(sealed, CLIENT.privateKey, id)).toThrow();
   });
 
   test("presign-upload stays durable: the durable route runs it, and the ephemeral route refuses it", async () => {
@@ -325,6 +395,13 @@ describe("the pieces", () => {
     expect(parametersDigest({ prefix: "docs/" })).toBe("af01a8a47caac3fd5f01545d1de4ed3e041257192cf0c45d6f6bd86b77c6b8c4");
     // Key order does not matter, at any depth.
     expect(parametersDigest({ b: { y: 1, x: 2 }, a: 1 })).toBe(parametersDigest({ a: 1, b: { x: 2, y: 1 } }));
+  });
+
+  test("the reply key's fingerprint: sha256 of its text as received, not of the bytes it decodes to", () => {
+    const replyKey = "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM";
+    expect(replyKeyFingerprint(replyKey)).toBe("68f5107599af0a2b77c91b3a36db3a55af80fd5e08944aa7857d0acb2f0c4f87");
+    expect(replyKeyFingerprint(replyKey)).not.toBe("d19bf3f082782c87b783fe7134698aeff6e66d9f86afaf7cf9e9b8bf40bab3ff");
+    expect(replyKeyFingerprint(CLIENT.replyKey)).toBe(fingerprintOf(CLIENT.replyKey));
   });
 
   test("wire codes: the worker's own as they are; AWS names in upper snake case; anything else WORKER", () => {

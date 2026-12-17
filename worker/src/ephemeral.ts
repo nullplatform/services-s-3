@@ -1,44 +1,50 @@
 /**
  * The S3 browser's reads as EPHEMERAL link actions: their specifications declare
  * `"annotations": { "execution": "ephemeral", "timeout_ms": … }` (aws-s3-bucket/specs/links/connect/actions).
- * The explorer creates the action with a fresh `reply_key` among its parameters; service-api does
- * not notify the agent when it becomes `pending` (after any approval). The explorer then calls
- * `POST /link/{id}/action/{id}/execute`: service-api moves the action from `pending` to `in_progress`
- * (one caller wins) and delivers it here synchronously, keeping none of the answer. The delivery
- * carries identifiers only, never the parameters:
+ * The explorer creates the action with its parameters alone, no reply key among them; service-api
+ * does not notify the agent when it becomes `pending` (after any approval). Whenever its creator
+ * wants the answer, from any tab, the explorer makes a fresh X25519 key pair and calls
+ * `POST /link/{id}/action/{id}/execute` with `{ reply_key }`: in one step service-api moves the
+ * action from `pending` to `in_progress` (one caller wins) and stores the key's fingerprint on it
+ * (`results.reply_key_sha256`, digest.ts), then delivers it here synchronously, keeping none of the
+ * answer. The delivery carries identifiers and that reply key, never the parameters:
  *
  *   `{ id, action: "service:action:execute", specification: { id, slug }, link: { id, specification: { id, slug } },
- *      service: { id, specification: { id, slug } }, created_by, requested_by, parameters_digest, ... }`
+ *      service: { id, specification: { id, slug } }, created_by, requested_by, parameters_digest, reply_key, ... }`
  *
  * The answer goes back on stdout in the same call, and nowhere else: never a PATCH of the action.
  *
  *   `{ "ok": true, "sealed": {v,epk,iv,ct} }`  or  `{ "ok": false, "code": "NO_SUCH_KEY", "sealed"?: {...} }`
  *
  * `code` is always `^[A-Z][A-Z0-9_]{0,63}$`; the details, like the data, are only inside `sealed`.
- * The delivery only says WHICH action to answer: everything else is read from service-api. Per
- * delivery, failing closed:
+ * The delivery only says WHICH action to answer, and with which key: everything else is read from
+ * service-api. Per delivery, failing closed:
  *
- *   a. a worker without a link role account answers LINK_ROLE_NOT_CONFIGURED without a call.
+ *   a. a worker without a link role account answers LINK_ROLE_NOT_CONFIGURED without a call; a
+ *      delivery without a valid action id, link id, requester, parameters digest or reply key (43
+ *      base64url characters) answers BAD_REQUEST without a call.
  *   b. an action id is taken in this process before the first await: one execution per action.
  *   c. verify, from service-api only (`GET /link/{id}/action/{id}`): the action is this link's and
  *      `in_progress`; it was created by the user the delivery names as `requested_by`; the sha256 of
  *      the canonical JSON of its parameters, as service-api returns them, is the delivery's
- *      `parameters_digest` (digest.ts); its specification is the link specification's own action of
- *      one of the four reads and declares `execution: ephemeral`; it moved to `in_progress` no
- *      longer ago than that specification's `timeout_ms` plus CLOCK_SKEW_MS; the link is active (or
- *      updating). A refusal here answers its code alone.
- *   d. the parameters follow the action's rules (protocol.ts), its `reply_key` included.
+ *      `parameters_digest` (digest.ts); its `results.reply_key_sha256` is the fingerprint of the
+ *      delivery's `reply_key` (REPLY_KEY_MISMATCH otherwise), which binds the reply key to the
+ *      action: the delivery cannot choose the key the answer is sealed to; its specification is the
+ *      link specification's own action of one of the four reads and declares `execution: ephemeral`;
+ *      it moved to `in_progress` no longer ago than that specification's `timeout_ms` plus
+ *      CLOCK_SKEW_MS; the link is active (or updating). A refusal here answers its code alone.
+ *   d. the reply key is usable (seal.ts), and the parameters follow the action's rules (protocol.ts,
+ *      as an ephemeral read's: no reply key among them).
  *   e. `/authz`: the action's creator holds LINK_PERMISSION[slug] at the link's NRN.
  *   f. the link's own IAM role, as for a durable action (handler.ts), then the operation.
- *   g. the answer, or from (d) on a failure's details, is sealed to the action's own `reply_key` as
- *      service-api returns it (seal.ts v1, bound to the action id): never to a key the delivery
- *      carries.
+ *   g. the answer, or from (d) on a failure's details, is sealed to the delivery's `reply_key`, the
+ *      one (c) found bound to the action (seal.ts v1, bound to the action id).
  *
  * Nothing of the parameters, the reply key or the answer is logged.
  */
 import { type HandlerConfig, checkOpen, checkPermission, checkWrites, describe, resolveRole, runOnTarget, scrub } from "./handler";
 import { actionSpecificationOf, codeOf, hasLinkRoleAccount, logText } from "./browserAction";
-import { parametersDigest } from "./digest";
+import { parametersDigest, replyKeyFingerprint } from "./digest";
 import type { ActionSpecification, Link, LinkAction, Platform } from "./platform";
 import { type Action, CommandError, EPHEMERAL_ACTIONS, REPLY_KEY, isBrowserAction, isEphemeralSpecification, parseParameters } from "./protocol";
 import { type AssumeRole, createAssumeRole } from "./role";
@@ -111,6 +117,15 @@ export function executionTimeoutOf(specification: ActionSpecification): number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= EXECUTION_TIMEOUT_MAX_MS ? value : EXECUTION_TIMEOUT_MAX_MS;
 }
 
+/** What a delivery names: the action, its link, who asked for the execution, and with which digest and reply key. */
+interface Delivery {
+  actionId: string;
+  linkId: string;
+  requestedBy: string;
+  digest: string;
+  replyKey: string;
+}
+
 interface Verified {
   link: Link;
   action: LinkAction;
@@ -119,9 +134,8 @@ interface Verified {
   createdBy: string;
 }
 
-/** The action's reply key, when it is one an answer can be sealed to. */
-function usableReplyKey(value: unknown): string | undefined {
-  if (typeof value !== "string" || !REPLY_KEY.test(value)) return undefined;
+/** The reply key, when it is one an answer can be sealed to. */
+function usableReplyKey(value: string): string | undefined {
   try {
     checkReplyKey(value);
     return value;
@@ -136,7 +150,7 @@ export function createEphemeralActionHandler({ platform, store, config, assumeRo
   const running = new Set<string>();
 
   /** The action, its specification and the link as service-api has them; see (c) above. */
-  async function verify(linkId: string, actionId: string, requestedBy: string, digest: string): Promise<Verified> {
+  async function verify({ linkId, actionId, requestedBy, digest, replyKey }: Delivery): Promise<Verified> {
     const action = await platform.getLinkAction(linkId, actionId);
     // service-api reads an action by its id alone (ActionController.read): the link in the path only authorizes the read.
     if (String(action.link_id ?? "") !== linkId) throw new CommandError(`action ${actionId} is not an action of link ${linkId}`, 403, "NOT_A_BROWSER_ACTION");
@@ -146,6 +160,9 @@ export function createEphemeralActionHandler({ platform, store, config, assumeRo
     if (createdBy !== requestedBy) throw new CommandError(`action ${actionId} was not created by the user who asked for this execution`, 403, "NOT_ACTION_CREATOR");
     // The parameters as service-api returns them are the ones that run: the digest says they are the ones the execution was started for.
     if (parametersDigest(action.parameters) !== digest) throw new CommandError(`the parameters of action ${actionId} are not the ones this execution was started for`, 403, "PARAMETERS_MISMATCH");
+    // The reply key is the one service-api bound to the action when it started this execution: its fingerprint, stored in the same step.
+    const fingerprint = record(action.results)?.reply_key_sha256;
+    if (typeof fingerprint !== "string" || !DIGEST.test(fingerprint) || fingerprint !== replyKeyFingerprint(replyKey)) throw new CommandError(`the reply key of this execution is not the one bound to action ${actionId}`, 403, "REPLY_KEY_MISMATCH");
 
     const link = await platform.getLink(linkId);
     if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
@@ -173,32 +190,33 @@ export function createEphemeralActionHandler({ platform, store, config, assumeRo
     }
   }
 
-  async function run(linkId: string, actionId: string, requestedBy: string, digest: string): Promise<EphemeralAnswer> {
+  async function run(delivery: Delivery): Promise<EphemeralAnswer> {
+    const { linkId, actionId, replyKey } = delivery;
     let verified: Verified;
     try {
-      verified = await verify(linkId, actionId, requestedBy, digest);
+      verified = await verify(delivery);
     } catch (error) {
       log(`[s3-browser] execution of action ${actionId} refused: ${logText(error)}`);
       return failure(error, actionId, undefined);
     }
     const { link, action, slug, createdBy } = verified;
-    // The only key anything is sealed to: the action's own, as service-api returns it.
-    const replyKey = usableReplyKey(record(action.parameters)?.reply_key);
+    // The only key anything is sealed to: the delivery's, now that (c) found it bound to the action.
+    const bound = usableReplyKey(replyKey);
     const secrets: string[] = [];
     try {
-      const command = parseParameters(slug, action.parameters);
-      checkReplyKey(command.reply_key!);
+      checkReplyKey(replyKey);
+      const command = parseParameters(slug, action.parameters, { ephemeral: true });
       checkWrites(command, config);
       await checkPermission(platform, command, link, linkId, createdBy);
       const target = await resolveRole(platform, command, config, secrets, assumeRole, link, linkId, actionId);
       const data = await runOnTarget(store, command, target);
-      const sealed = seal(command.reply_key!, actionId, { ok: true, data }, { maxBytes: sealMaxBytes });
+      const sealed = seal(replyKey, actionId, { ok: true, data }, { maxBytes: sealMaxBytes });
       log(`[s3-browser] ${slug} execution of action ${actionId} success`);
       return { ok: true, sealed };
     } catch (error) {
       const scrubbed = scrub(error, secrets);
       log(`[s3-browser] ${slug} execution of action ${actionId} failed: ${logText(scrubbed)}`);
-      return failure(scrubbed, actionId, replyKey);
+      return failure(scrubbed, actionId, bound);
     }
   }
 
@@ -215,14 +233,15 @@ export function createEphemeralActionHandler({ platform, store, config, assumeRo
     const linkId = typeof linkValue === "string" && ID.test(linkValue) ? linkValue : "";
     const requestedBy = typeof payload.requested_by === "string" ? payload.requested_by : "";
     const digest = typeof payload.parameters_digest === "string" && DIGEST.test(payload.parameters_digest) ? payload.parameters_digest : "";
-    if (!actionId || !linkId || !requestedBy || !digest) {
-      log(`[s3-browser] execution of action ${actionId || "(no valid id)"} refused: the delivery names no valid action, link, requester or parameters digest`);
+    const replyKey = typeof payload.reply_key === "string" && REPLY_KEY.test(payload.reply_key) ? payload.reply_key : "";
+    if (!actionId || !linkId || !requestedBy || !digest || !replyKey) {
+      log(`[s3-browser] execution of action ${actionId || "(no valid id)"} refused: the delivery names no valid action, link, requester, parameters digest or reply key`);
       return { ok: false, code: "BAD_REQUEST" };
     }
     if (running.has(actionId)) return { ok: false, code: "ALREADY_TAKEN" };
     running.add(actionId);
     try {
-      return await run(linkId, actionId, requestedBy, digest);
+      return await run({ actionId, linkId, requestedBy, digest, replyKey });
     } finally {
       running.delete(actionId);
     }

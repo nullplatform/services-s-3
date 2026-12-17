@@ -73,9 +73,9 @@ describe("routing: the S3 browser's link actions", () => {
   });
 });
 
-/** An ephemeral action's execution as service-api delivers it synchronously: identifiers only. */
+/** An ephemeral action's execution as service-api delivers it synchronously: identifiers, and the reply key the execute call carried. */
 const execution = (slug: string, extra: Record<string, unknown> = {}) => ({
-  notification: { id: "act-1", action: "service:action:execute", type: "custom", created_by: "u-1", requested_by: "u-1", parameters_digest: "0".repeat(64), specification: { id: "as-1", slug }, link: { id: "lnk-1", specification: { id: "ls-1", slug: "connect" } }, ...extra },
+  notification: { id: "act-1", action: "service:action:execute", type: "custom", created_by: "u-1", requested_by: "u-1", parameters_digest: "0".repeat(64), reply_key: "A".repeat(43), specification: { id: "as-1", slug }, link: { id: "lnk-1", specification: { id: "ls-1", slug: "connect" } }, ...extra },
 });
 
 describe("routing: ephemeral executions", () => {

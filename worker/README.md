@@ -59,47 +59,53 @@ service and link it handles (see [Limits](#limits)).
 
 The four reads (`list-objects`, `search-objects`, `head-object`, `presign-download`) declare
 `"annotations": { "execution": "ephemeral", "timeout_ms": 20000 }` in their specifications. The explorer creates the
-action as any other, with a fresh `reply_key` among its parameters; service-api does not notify the agent when it
-becomes `pending` (after any approval). The explorer then executes it, once, and the answer is never stored:
+action as any other, with its parameters alone (no reply key among them); service-api does not notify the agent when
+it becomes `pending` (after any approval). Whenever its creator wants the answer, later and from any tab, the explorer
+makes a fresh X25519 key pair and executes the action, once, sending the public key as `reply_key`. In the same step
+that starts the execution, service-api stores that key's fingerprint on the action. The answer is never stored:
 
 ```
-explorer ── POST /link/{id}/action {specification_id, parameters + reply_key} ──▶ service-api: pending | pending_create (approval)
-explorer ── POST /link/{id}/action/{actionId}/execute ──▶ service-api: creator? pending → in_progress (one caller wins)
-service-api ── sync notification, source service, responder_only, response not stored, identifiers only ──▶ agent ──▶ this worker
+explorer ── POST /link/{id}/action {specification_id, parameters} ──▶ service-api: pending | pending_create (approval)
+explorer ── POST /link/{id}/action/{actionId}/execute {reply_key} ──▶ service-api: creator? pending → in_progress + results.reply_key_sha256 (one caller wins)
+service-api ── sync notification, source service, responder_only, response not stored, identifiers + reply_key ──▶ agent ──▶ this worker
 worker ── GET the action, the link, its action specifications ── /authz ── link's service ── STS AssumeRole ──▶ S3
 worker ── stdout {ok: true, sealed} | {ok: false, code, sealed?} ──▶ agent ──▶ notifications-api ──▶ service-api ──▶ explorer (same HTTP call)
 ```
 
-The delivery carries identifiers only: the action `id`, `link.id`, the specification ids and slugs, `created_by`,
-`requested_by` (who called execute) and `parameters_digest`. Never the parameters. Per delivery
+The delivery carries identifiers: the action `id`, `link.id`, the specification ids and slugs, `created_by`,
+`requested_by` (who called execute) and `parameters_digest`; and the `reply_key` the execute call carried, a public
+key. Never the parameters. Per delivery
 ([`src/ephemeral.ts`](src/ephemeral.ts)), failing closed, every refusal an answer (`ok: false`):
 
 1. Every `action: "service:action:execute"` is this route's, whatever its slug: none reaches the durable route or bash.
    A worker without `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` answers `LINK_ROLE_NOT_CONFIGURED` without a call. A delivery
-   without a valid action id, link id, `requested_by` or `parameters_digest` answers `BAD_REQUEST` without a call.
+   without a valid action id, link id, `requested_by`, `parameters_digest` or `reply_key` (43 base64url characters)
+   answers `BAD_REQUEST` without a call.
 2. An action id is taken in this process before the first await (`ALREADY_TAKEN` for a second delivery).
 3. `GET /link/{id}/action/{id}`: this link's (`NOT_A_BROWSER_ACTION`), `in_progress` (`ACTION_NOT_IN_PROGRESS`),
    created by `requested_by` (`NOT_ACTION_CREATOR`), and the sha256 of the canonical JSON of its parameters, exactly as
    that read returns them, is `parameters_digest` ([`src/digest.ts`](src/digest.ts), `safe-stable-stringify` as
-   service-api; `PARAMETERS_MISMATCH`).
+   service-api; `PARAMETERS_MISMATCH`). Its `results.reply_key_sha256` is the lowercase sha256 hex of the delivery's
+   `reply_key`, as text (`REPLY_KEY_MISMATCH`): this binds the reply key to the action, so the delivery cannot choose
+   the key the answer is sealed to.
 4. Its specification, by id among the link specification's: one of the four reads (`NOT_A_BROWSER_ACTION`) whose
    annotations say `execution: ephemeral` (`ACTION_NOT_EPHEMERAL`; a cached copy that does not is read again). The
    action moved to `in_progress` no longer ago than the specification's `timeout_ms` (25 s without one) plus 5 s for
    clock differences (`ACTION_EXPIRED`): an execution service-api stopped waiting for is never served. The link is
    open (`LINK_NOT_READY`).
-5. The parameters follow the action's rules, `reply_key` included (`BAD_REQUEST`); then `/authz`, the link's role and
-   the operation, exactly as for a durable action (below).
+5. The reply key is usable (canonical, not a low-order point) and the parameters follow the action's rules, with no
+   `reply_key` among them (`BAD_REQUEST`); then `/authz`, the link's role and the operation, exactly as for a durable
+   action (below).
 
 A refusal in steps 1 to 4 carries the code alone. From step 5 on, the answer, or a failure's details, is sealed to the
-action's own `reply_key` as service-api returns it, never to a key the delivery carries (seal v1, bound to the action
-id). `code` is always `^[A-Z][A-Z0-9_]{0,63}$`: the worker's own codes as they are, an AWS error name in upper snake
+delivery's `reply_key`, the one step 3 found bound to the action (seal v1, bound to the action id). `code` is always `^[A-Z][A-Z0-9_]{0,63}$`: the worker's own codes as they are, an AWS error name in upper snake
 case (`NoSuchKey` → `NO_SUCH_KEY`; the original is in the sealed details). Nothing is PATCHed and nothing is written to
 `results`: service-api ends the action `success` or `failed` from the answer.
 
 `presign-upload` signs a write and stays durable, like the deletes. The durable route leaves an action of an ephemeral
 specification alone (`ACTION_IS_EPHEMERAL`). The channel is the package's usual one (source `service`). The four
 specifications need a service-api that accepts the `execution` and `timeout_ms` annotations and
-`POST /link/{id}/action/{id}/execute`.
+`POST /link/{id}/action/{id}/execute {reply_key}`, storing the key's fingerprint on the action.
 
 ## The browser-action route: the S3 browser
 
@@ -125,6 +131,9 @@ worker ── re-read the action; PATCH success {sealed} | failed {error.code, s
 | `presign-upload` | `key`, `size` (bytes), `content_type?`, `reply_key`: a form for one file of exactly that size at exactly that key | `service:link:write` | `sealed` |
 | `delete-object` | `key` | `service:link:write` | in clear: `key`, `status` (`deleted`/`failed`), `message` |
 | `delete-folder` | `prefix`: a folder, ending in `/`, inside the link's `path_prefix` and not that prefix itself. Every object under it, at any depth, in one `DeleteObjects` request; refused whole over 1000 objects | `service:link:write` | in clear: `prefix`, `status` (`deleted`/`failed`), `deleted` and `failed` counts, `message`; never a key |
+
+As ephemeral actions (this repository's specifications), the four reads take the same parameters without `reply_key`:
+it comes with the execute call (above).
 
 Keys and prefixes are relative, keys are never a folder, and both fit S3's 1024 bytes of UTF-8. Every result also
 holds `claim` (a random token), and a failure `error.code`.
@@ -212,8 +221,9 @@ result. The worker's log names action ids, slugs and codes, and a message only f
 
 Anyone with `service:action:read` on the link reads its actions, and an approval of `service:action:create` (such as a
 policy on `delete-object`) copies them. So a read's result is encrypted to a key only the requesting browser tab holds
-([`src/seal.ts`](src/seal.ts)). The explorer makes a fresh X25519 key pair per action (no `crypto.subtle` in the UI
-plugin sandbox: @noble) and sends its public key as `reply_key`. The worker:
+([`src/seal.ts`](src/seal.ts)). The explorer makes a fresh X25519 key pair (no `crypto.subtle` in the UI plugin
+sandbox: @noble) and sends its public key as `reply_key`: among a durable action's parameters, or with each execute call
+of an ephemeral one. The worker:
 
 ```
 (sk_w, pk_w) = a fresh X25519 key pair
@@ -229,8 +239,8 @@ shared test vector (Bun's node:crypto passes it). The plaintext is capped at 512
 PATCH stays under service-api's 1 MiB default body limit after base64url (what the gateway in front of it accepts is
 not verified). A late or duplicate run seals to a key the tab already dropped: nobody can open it.
 
-**In clear on the action:** its parameters (object keys, prefixes and search text, and the reply key, a public key),
-`created_by`, status and timestamps, the claim token, a generic message and, on failure, `results.error.code`.
+**In clear on the action:** its parameters (object keys, prefixes and search text, and a durable read's reply key, a
+public key), an ephemeral read's `results.reply_key_sha256` (the fingerprint of a public key), `created_by`, status and timestamps, the claim token, a generic message and, on failure, `results.error.code`.
 `delete-object`'s `key`, `status` and `message` are in clear too, and so are `delete-folder`'s `prefix`, `status`,
 counts and `message` (never a key of the folder): they hold no data, and their approval can outlive the tab (and the
 private key) that asked. Presigned URLs and upload forms are sealed and short: downloads 300 s (was 900),

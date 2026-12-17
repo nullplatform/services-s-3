@@ -4,6 +4,7 @@
  * service-api merges them), an S3 store that records what it was asked, and a runner that creates
  * an action the way the explorer does and hands its notification to the worker.
  */
+import { createHash } from "node:crypto";
 import { type BrowserActionHandler, type BrowserOutcome, createBrowserActionHandler } from "../src/browserAction";
 import { parametersDigest } from "../src/digest";
 import { type EphemeralActionHandler, type EphemeralAnswer, EXECUTE_ACTION, createEphemeralActionHandler } from "../src/ephemeral";
@@ -37,7 +38,7 @@ export const SPEC_ID: Record<string, string> = {
   "rotate-key": "as-rotate",
 };
 
-/** The explorer's key pair: the reply key every read action carries, and the private key that opens it. */
+/** The explorer's key pair: the reply key a durable read carries, or an execute call sends, and the private key that opens it. */
 export const CLIENT = createReplyKey(Buffer.alloc(32, 0x11));
 
 const BUCKET_SERVICE = { id: "svc-bucket", status: "active", specification_id: "spec-s3", attributes: { bucket_name: "link-bucket", bucket_region: "sa-east-1" } };
@@ -256,7 +257,8 @@ export function notificationOf(id: string, slug: string, linkId: string, paramet
 
 /**
  * The synchronous delivery service-api makes when an ephemeral action is executed, as the SDK hands
- * it to a route (unwrapped): identifiers only, and the digest of the parameters it holds.
+ * it to a route (unwrapped): identifiers only, and the digest of the parameters it holds. The reply
+ * key the execute call carried goes in `extra`.
  */
 export function executionOf(id: string, slug: string, linkId: string, parameters: Record<string, unknown>, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -290,9 +292,12 @@ export interface ExecuteOptions {
   action?: Partial<LinkAction>;
   /** Fields of the delivery that differ from service-api's. */
   notification?: Record<string, unknown>;
-  /** false: the parameters are stored as given, without the explorer's reply key. */
-  replyKey?: boolean;
+  /** The key pair the explorer makes for this execute call (CLIENT by default): its reply key is sent, its private key opens the answer. */
+  keyPair?: { privateKey: Uint8Array; replyKey: string };
 }
+
+/** The fingerprint service-api stores on the action at execute: sha256 hex of the reply key's UTF-8 text, as received. */
+export const fingerprintOf = (replyKey: string): string => createHash("sha256").update(replyKey, "utf8").digest("hex");
 
 /** What a stored action says, read as the explorer reads it. */
 export function readAction(id: string, action: LinkAction, outcome: BrowserOutcome): Ran {
@@ -350,21 +355,21 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
   }
 
   /**
-   * Stores an ephemeral action as service-api leaves it on `POST …/execute`: created by `u-1` with the
-   * explorer's reply key among its parameters, moved to `in_progress` just now. Returns its id and
-   * the delivery service-api sends for it.
+   * Stores an ephemeral action as service-api leaves it on `POST …/execute {reply_key}`: created by
+   * `u-1` with its parameters alone, moved to `in_progress` just now with the fingerprint of the
+   * execute call's reply key in its results. Returns its id and the delivery service-api sends for
+   * it, which carries that reply key.
    */
-  function startExecution(slug: string, parameters: Record<string, unknown> = {}, { linkId = "lnk-1", action = {}, notification = {}, replyKey = true }: ExecuteOptions = {}) {
+  function startExecution(slug: string, parameters: Record<string, unknown> = {}, { linkId = "lnk-1", action = {}, notification = {}, keyPair = CLIENT }: ExecuteOptions = {}) {
     const id = action.id ?? nextActionId();
-    const stored = replyKey && isBrowserAction(slug) && SEALED_ACTIONS.has(slug) ? { ...parameters, reply_key: CLIENT.replyKey } : parameters;
-    fake.actions.set(id, { id, link_id: linkId, status: "in_progress", specification_id: SPEC_ID[slug] ?? "as-unknown", parameters: stored, results: {}, created_by: "u-1", updated_at: new Date(now()).toISOString(), ...action });
-    return { id, payload: executionOf(id, slug, linkId, stored, notification) };
+    fake.actions.set(id, { id, link_id: linkId, status: "in_progress", specification_id: SPEC_ID[slug] ?? "as-unknown", parameters, results: { reply_key_sha256: fingerprintOf(keyPair.replyKey) }, created_by: "u-1", updated_at: new Date(now()).toISOString(), ...action });
+    return { id, payload: executionOf(id, slug, linkId, parameters, { reply_key: keyPair.replyKey, ...notification }) };
   }
 
-  /** Starts an execution, delivers it to the worker, and opens what it answered. */
+  /** Starts an execution, delivers it to the worker, and opens what it answered with the execute call's private key. */
   async function execute(slug: string, parameters: Record<string, unknown> = {}, options: ExecuteOptions = {}): Promise<Executed> {
     const { id, payload } = startExecution(slug, parameters, options);
-    return openAnswer(id, await ephemeral(payload));
+    return openAnswer(id, await ephemeral(payload), (options.keyPair ?? CLIENT).privateKey);
   }
 
   return { ...fake, handler, ephemeral, run, create, execute, startExecution, calls: recording.calls, assumed, warnings, logs };

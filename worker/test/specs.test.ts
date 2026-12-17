@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import Ajv from "ajv";
 import { EXECUTION_TIMEOUT_MAX_MS } from "../src/ephemeral";
-import { ACTION_FIELDS, BROWSER_ACTIONS, EPHEMERAL_ACTIONS, SEALED_ACTIONS } from "../src/protocol";
+import { BROWSER_ACTIONS, EPHEMERAL_ACTIONS, SEALED_ACTIONS, fieldsOf } from "../src/protocol";
 import { CLIENT, baseLink, setup } from "./support";
 
 // The action specifications the service publishes (aws-s3-bucket/specs/links/connect/actions) and
@@ -29,12 +29,22 @@ describe("the published action specifications", () => {
     for (const slug of BROWSER_ACTIONS) {
       const spec = specOf(slug);
       expect([slug, spec.slug, spec.type, spec.parallelize, spec.retryable]).toEqual([slug, slug, "custom", true, false]);
-      const schema = spec.parameters.schema as { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean };
-      expect(Object.keys(schema.properties).sort()).toEqual([...ACTION_FIELDS[slug]].sort());
+      const schema = spec.parameters.schema as { properties: Record<string, unknown>; required: string[]; additionalProperties: boolean; uiSchema: { elements: Array<{ scope: string }> } };
+      const ephemeral = EPHEMERAL_ACTIONS.has(slug);
+      expect([slug, Object.keys(schema.properties).sort()]).toEqual([slug, [...fieldsOf(slug, { ephemeral })].sort()]);
       expect(schema.additionalProperties).toBe(false);
-      // The reads, ephemeral or not, carry the key their answer is sealed to, set when the action is created.
-      expect(schema.required.includes("reply_key")).toBe(SEALED_ACTIONS.has(slug));
+      // A durable read carries the key its result is sealed to, set when the action is created; an ephemeral read's comes with its execute call.
+      expect([slug, schema.required.includes("reply_key")]).toEqual([slug, SEALED_ACTIONS.has(slug) && !ephemeral]);
+      // The form shows declared parameters only.
+      for (const element of schema.uiSchema.elements) expect([slug, element.scope.replace("#/properties/", "") in schema.properties]).toEqual([slug, true]);
     }
+  });
+
+  test("the ephemeral reads declare no reply key in their parameters; presign-upload, durable, still requires one", () => {
+    for (const slug of EPHEMERAL_ACTIONS) expect([slug, JSON.stringify(specOf(slug).parameters).includes("reply_key")]).toEqual([slug, false]);
+    const upload = specOf("presign-upload").parameters.schema as { properties: Record<string, unknown>; required: string[] };
+    expect(upload.required).toContain("reply_key");
+    expect(upload.properties).toHaveProperty("reply_key");
   });
 
   test("the four reads are ephemeral, within service-api's limits; presign-upload and the deletes stay durable", () => {
@@ -57,16 +67,18 @@ describe("the published action specifications", () => {
     }
   });
 
-  test("the parameters the explorer sends are valid; a bad reply key or an unknown field is not", () => {
+  test("the parameters the explorer sends are valid; a bad reply key, a reply key on an ephemeral read, or an unknown field is not", () => {
     for (const slug of BROWSER_ACTIONS) {
       const validate = ajv.compile(specOf(slug).parameters.schema);
-      const parameters = SEALED_ACTIONS.has(slug) ? { ...PARAMETERS[slug], reply_key: CLIENT.replyKey } : PARAMETERS[slug];
+      const durableRead = SEALED_ACTIONS.has(slug) && !EPHEMERAL_ACTIONS.has(slug);
+      const parameters = durableRead ? { ...PARAMETERS[slug], reply_key: CLIENT.replyKey } : PARAMETERS[slug];
       expect([slug, validate(parameters)]).toEqual([slug, true]);
       expect(validate({ ...parameters, bucket: "other" })).toBe(false);
-      if (SEALED_ACTIONS.has(slug)) {
+      if (durableRead) {
         expect(validate({ ...parameters, reply_key: "short" })).toBe(false);
         expect(validate(PARAMETERS[slug])).toBe(false);
       }
+      if (EPHEMERAL_ACTIONS.has(slug)) expect([slug, validate({ ...parameters, reply_key: CLIENT.replyKey })]).toEqual([slug, false]);
     }
   });
 

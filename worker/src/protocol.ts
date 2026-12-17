@@ -24,9 +24,10 @@ export const SEALED_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-object
 /**
  * The reads that run as ephemeral link actions (ephemeral.ts): their specifications declare
  * `"annotations": { "execution": "ephemeral", "timeout_ms": … }`. Each action runs once, through
- * `POST /link/{id}/action/{id}/execute`, and its sealed answer goes back in that same call; nothing
- * is stored on the action. Their `reply_key` stays a parameter, set when the action is created.
- * `presign-upload` signs a write (`service:link:write`) and stays durable, like the deletes.
+ * `POST /link/{id}/action/{id}/execute`, and its sealed answer goes back in that same call; the answer
+ * is never stored on the action. Their `reply_key` is not a parameter: the execute call carries it,
+ * and service-api binds it to the action (ephemeral.ts). `presign-upload` signs a write
+ * (`service:link:write`) and stays durable, like the deletes.
  */
 export const EPHEMERAL_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download"]);
 
@@ -61,7 +62,7 @@ export interface Command {
   size?: number;
   /** presign-upload only: the content type S3 stores for the object. */
   content_type?: string;
-  /** The reads only: the X25519 public key the result is sealed to (seal.ts). */
+  /** A durable read only: the X25519 public key the result is sealed to (seal.ts). An ephemeral read's comes with its execute call. */
   reply_key?: string;
 }
 
@@ -79,7 +80,10 @@ export class CommandError extends Error {
 /** S3's limit on a key, in UTF-8 bytes. */
 const KEY_MAX = 1024;
 
-/** Parameters each action accepts; anything else is refused, as the schemas do (additionalProperties: false). */
+/**
+ * Parameters each action accepts as a durable action; anything else is refused, as the schemas do
+ * (additionalProperties: false). An ephemeral read accepts the same without `reply_key` (fieldsOf).
+ */
 export const ACTION_FIELDS: Record<Action, string[]> = {
   "list-objects": ["prefix", "token", "limit", "reply_key"],
   "search-objects": ["prefix", "query", "token", "limit", "reply_key"],
@@ -96,6 +100,16 @@ export const REPLY_KEY = /^[A-Za-z0-9_-]{43}$/;
 
 const bytes = (value: string) => Buffer.byteLength(value, "utf8");
 
+/** How an action's parameters are read: as a durable action's, or as an ephemeral read's (no `reply_key`). */
+export interface ParseOptions {
+  ephemeral?: boolean;
+}
+
+/** The parameters an action accepts: an ephemeral read's reply key comes with its execute call, never among them. */
+export function fieldsOf(action: Action, { ephemeral = false }: ParseOptions = {}): string[] {
+  return ephemeral ? ACTION_FIELDS[action].filter((field) => field !== "reply_key") : ACTION_FIELDS[action];
+}
+
 export function isBrowserAction(slug: unknown): slug is Action {
   return typeof slug === "string" && (BROWSER_ACTIONS as readonly string[]).includes(slug);
 }
@@ -103,13 +117,15 @@ export function isBrowserAction(slug: unknown): slug is Action {
 /**
  * An action's parameters as the action specifications define them: only the declared fields,
  * with the rules the schemas cannot say (a key is not a folder, fits S3's limit in bytes, …).
- * Used on the action as service-api returns it, never on the notification.
+ * Used on the action as service-api returns it, never on the notification. A durable read needs its
+ * `reply_key` among them; an ephemeral one (`ephemeral: true`) takes none.
  */
-export function parseParameters(action: Action, raw: unknown): Command {
+export function parseParameters(action: Action, raw: unknown, options: ParseOptions = {}): Command {
   const input = raw === undefined || raw === null ? {} : raw;
   if (typeof input !== "object" || Array.isArray(input)) throw new CommandError("parameters must be an object", 400);
   const body = input as Record<string, unknown>;
-  const extra = Object.keys(body).filter((field) => !ACTION_FIELDS[action].includes(field));
+  const fields = fieldsOf(action, options);
+  const extra = Object.keys(body).filter((field) => !fields.includes(field));
   if (extra.length) throw new CommandError(`unexpected parameter(s): ${extra.join(", ")}`, 400);
 
   const prefix = body.prefix === undefined || body.prefix === null ? "" : body.prefix;
@@ -150,7 +166,7 @@ export function parseParameters(action: Action, raw: unknown): Command {
     if (!(DISPOSITIONS as readonly unknown[]).includes(disposition)) throw new CommandError(`disposition must be one of ${DISPOSITIONS.join(", ")}`, 400);
     command.disposition = disposition as Disposition;
   }
-  if (SEALED_ACTIONS.has(action)) {
+  if (SEALED_ACTIONS.has(action) && !options.ephemeral) {
     if (typeof body.reply_key !== "string" || !REPLY_KEY.test(body.reply_key)) throw new CommandError("reply_key is required (the X25519 public key the result is sealed to, 43 base64url characters)", 400);
     command.reply_key = body.reply_key;
   }
