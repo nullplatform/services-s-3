@@ -282,9 +282,9 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 | `S3_BROWSER_VIEW_TTL_SECONDS` | lifetime of a `presign-download` with `disposition: inline`, default 60, at most 604800; capped the same way |
 | `S3_BROWSER_UPLOAD_TTL_SECONDS` | upload form lifetime, default 300, at most 604800; capped at the role session |
 | `S3_BROWSER_UPLOAD_MAX_BYTES` | largest file an upload form is signed for, default 104857600 (100 MiB) |
-| `S3_BROWSER_SEARCH_BUDGET_MS` | how long one `search-objects` keeps asking S3 for more keys before it answers with what it found, default 8000 |
+| `S3_BROWSER_SEARCH_BUDGET_MS` | how long one `search-objects` keeps asking S3 for more keys before it answers with what it found, default 8000, at most 10000 (half of the 20 s service-api waits for the answer) |
 
-The five numeric settings above take a positive whole number (the three lifetimes at most 604800, S3's limit for a presigned URL); unset or blank is the default. Any other value (`100MB`,
+The five numeric settings above take a positive whole number (the three lifetimes at most 604800, S3's limit for a presigned URL, and the search budget at most 10000); unset or blank is the default. Any other value (`100MB`,
 `5m`, `0`) stops the worker at startup with `[s3-browser] not starting: <variable> must be a positive whole number …`.
 
 ## Develop

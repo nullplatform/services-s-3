@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import Ajv from "ajv";
 import { EXECUTION_TIMEOUT_MAX_MS } from "../src/ephemeral";
 import { BROWSER_ACTIONS, EPHEMERAL_ACTIONS, SEALED_ACTIONS, fieldsOf } from "../src/protocol";
+import { SEARCH_BUDGET_MAX_MS } from "../src/settings";
 import { CLIENT, baseLink, setup } from "./support";
 
 // The action specifications the service declares (aws-s3-bucket/specs/links/connect/actions) and
@@ -59,9 +60,11 @@ describe("the published action specifications", () => {
       }
       expect([slug, Object.keys(spec.annotations).sort()]).toEqual([slug, ["execution", "timeout_ms"]]);
       expect([slug, spec.annotations.execution]).toEqual([slug, "ephemeral"]);
-      // service-api waits at most 25 s; search-objects asks S3 for up to S3_BROWSER_SEARCH_BUDGET_MS (8 s) and needs room for the checks.
+      // service-api waits at most 25 s; search-objects asks S3 for up to S3_BROWSER_SEARCH_BUDGET_MS (8 s, at
+      // most SEARCH_BUDGET_MAX_MS) and needs as long again for the checks, the page past the budget and the seal.
       const timeout = spec.annotations.timeout_ms as number;
       expect([slug, Number.isInteger(timeout) && timeout >= 15000 && timeout <= EXECUTION_TIMEOUT_MAX_MS]).toEqual([slug, true]);
+      if (slug === "search-objects") expect(timeout).toBeGreaterThanOrEqual(2 * SEARCH_BUDGET_MAX_MS);
       // Nothing is stored on an ephemeral action.
       expect([slug, spec.results]).toEqual([slug, { schema: {}, values: {} }]);
     }
