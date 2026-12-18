@@ -34,7 +34,7 @@ const list = (value: string | undefined, fallback: string) =>
 const serving = env.NP_AGENT_PLUGIN?.trim() === "np-agent-v1" || Boolean(env.NP_GRPC_LISTEN?.trim());
 const stderrOnly: Mirror = { stdout: (text) => void process.stderr.write(text), stderr: (text) => void process.stderr.write(text) };
 
-// A numeric setting that does not parse stops the worker here, before it takes a command.
+// A setting that does not parse stops the worker here, before it takes a command.
 let settings: ReturnType<typeof browserSettingsOf>;
 try {
   settings = browserSettingsOf(env);
@@ -51,6 +51,7 @@ const browser = {
     specifications: list(env.S3_BROWSER_SPECIFICATIONS, DEFAULT_SPECIFICATIONS.join(",")),
     allowWrites: env.S3_BROWSER_ALLOW_WRITES === "1",
     uploadMaxBytes: settings.uploadMaxBytes,
+    permissions: settings.permissions,
     // The links' roles live in this account. Unset: this worker is not the S3 browser's, and leaves its actions alone.
     linkRole: { accountId: env.S3_BROWSER_LINK_ROLE_ACCOUNT_ID, partition: env.S3_BROWSER_LINK_ROLE_PARTITION || "aws" },
   },

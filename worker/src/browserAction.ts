@@ -26,7 +26,7 @@
  *   d. claim: PATCH `in_progress` with a random claim token. The deletes also let the claim
  *      settle and read it back (a duplicate delete is not harmless); a
  *      duplicate read is, so the reads skip that.
- *   e. `/authz`: the creator holds LINK_PERMISSION[slug] at the link's NRN (service-api lets anyone
+ *   e. `/authz`: the creator holds linkPermission(slug) at the link's NRN (service-api lets anyone
  *      with `service:action:create` on the link create the action).
  *   f-g. the bucket, region, `path_prefix` and `access_level` from the link and its service; the
  *      link's own IAM role assumed for 900 s, session named after the action (handler.ts).
@@ -277,7 +277,7 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
     try {
       // Checked after the claim, so only a run that holds the action reports a refusal.
       checkWrites(command, config);
-      await checkPermission(platform, command, link, linkId, createdBy);
+      await checkPermission(platform, command, config, link, linkId, createdBy);
       const target = await resolveRole(platform, command, config, secrets, assumeRole, link, linkId, actionId);
       report = reportOf(command, actionId, { data: await runOnTarget(store, command, target) });
     } catch (error) {

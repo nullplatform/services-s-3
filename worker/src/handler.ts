@@ -9,12 +9,15 @@ import { type Action, type Command, CommandError, FOLDER_ACTIONS } from "./proto
 import { type Link, type Platform, PlatformError, resolveBucket } from "./platform";
 import { type AssumeRole, type LinkRoleConfig, ROLE_SESSION_SECONDS, linkRoleArn, roleSessionName } from "./role";
 import { type ObjectStore, type StaticCredentials, StoreError, type Target, redact } from "./s3";
+import type { LinkPermissions } from "./settings";
 
 export interface HandlerConfig {
   /** Accepted specification slugs of a link's service; a trailing `*` matches a prefix. */
   specifications: string[];
   /** `presign-upload`, `delete-object` and `delete-folder` only when true. */
   allowWrites: boolean;
+  /** The permission the action's creator needs on the link, by kind of operation (S3_BROWSER_PERMISSION_*; DEFAULT_LINK_PERMISSIONS unless set). */
+  permissions: LinkPermissions;
   /** The largest file `presign-upload` signs a form for, in bytes (DEFAULT_UPLOAD_MAX_BYTES when unset). */
   uploadMaxBytes?: number;
   /** The account (and partition) the links' IAM roles live in. Without an account the worker leaves every action alone. */
@@ -38,30 +41,33 @@ export const DEFAULT_UPLOAD_MAX_BYTES = 104_857_600;
 export const FOLDER_DELETE_MAX_OBJECTS = 1000;
 
 /**
- * The services permission the user who created the action needs on the link, per operation: the
- * one that reads a link for reading its bucket, the one that changes a link for changing it.
- * service-api checks neither: creating a link action needs only `service:action:create`.
+ * Which of the configured permissions (HandlerConfig.permissions) the user who created the action
+ * needs on the link, per operation: reading the bucket, writing to it, deleting from it.
+ * service-api checks none of them: creating a link action needs only `service:action:create`.
  */
-export const LINK_PERMISSION: Record<Action, string> = {
-  "list-objects": "service:link:read",
-  "search-objects": "service:link:read",
-  "head-object": "service:link:read",
-  "presign-download": "service:link:read",
-  "presign-upload": "service:link:write",
-  "delete-object": "service:link:write",
-  "delete-folder": "service:link:write",
+const PERMISSION_KIND: Record<Action, keyof LinkPermissions> = {
+  "list-objects": "read",
+  "search-objects": "read",
+  "head-object": "read",
+  "presign-download": "read",
+  "presign-upload": "write",
+  "delete-object": "delete",
+  "delete-folder": "delete",
 };
+
+/** The permission `action` needs of its creator on the link, with these permissions. */
+export const linkPermission = (action: Action, permissions: LinkPermissions): string => permissions[PERMISSION_KIND[action]];
 
 /** The statuses of a link that may be browsed: `updating` too, since an update of the link does not close its bucket. */
 export const OPEN_LINK_STATUSES: ReadonlySet<string> = new Set(["active", "updating"]);
 
 /**
- * The user who created the action holds the services permission this operation needs, at the
- * link's own NRN: the same check the services API makes to read or change the link. A check that
- * cannot be made refuses, as a worker failure.
+ * The user who created the action holds the permission this operation needs, at the link's own
+ * NRN: with the default permissions, the same check the services API makes to read or change the
+ * link. A check that cannot be made refuses, as a worker failure.
  */
-export async function checkPermission(platform: Platform, command: Command, link: Link, linkId: string, actorId: string): Promise<void> {
-  const permission = LINK_PERMISSION[command.action];
+export async function checkPermission(platform: Platform, command: Command, config: HandlerConfig, link: Link, linkId: string, actorId: string): Promise<void> {
+  const permission = linkPermission(command.action, config.permissions);
   if (typeof link.entity_nrn !== "string" || !link.entity_nrn) throw new CommandError(`link ${linkId} has no NRN to check permissions at`, 403, "LINK_ACCESS_DENIED");
   let granted: boolean;
   try {

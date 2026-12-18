@@ -35,7 +35,7 @@
  *      CLOCK_SKEW_MS; the link is active (or updating). A refusal here answers its code alone.
  *   d. the reply key is usable (seal.ts), and the parameters follow the action's rules (protocol.ts,
  *      as an ephemeral read's: no reply key among them).
- *   e. `/authz`: the action's creator holds LINK_PERMISSION[slug] at the link's NRN.
+ *   e. `/authz`: the action's creator holds linkPermission(slug) at the link's NRN.
  *   f. the link's own IAM role, as for a durable action (handler.ts), then the operation.
  *   g. the answer, or from (d) on a failure's details, is sealed to the delivery's `reply_key`, the
  *      one (c) found bound to the action (seal.ts v1, bound to the action id).
@@ -207,7 +207,7 @@ export function createEphemeralActionHandler({ platform, store, config, assumeRo
       checkReplyKey(replyKey);
       const command = parseParameters(slug, action.parameters, { ephemeral: true });
       checkWrites(command, config);
-      await checkPermission(platform, command, link, linkId, createdBy);
+      await checkPermission(platform, command, config, link, linkId, createdBy);
       const target = await resolveRole(platform, command, config, secrets, assumeRole, link, linkId, actionId);
       const data = await runOnTarget(store, command, target);
       const sealed = seal(replyKey, actionId, { ok: true, data }, { maxBytes: sealMaxBytes });

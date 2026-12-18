@@ -1,10 +1,15 @@
 /**
- * The S3 browser's numeric settings, read from the environment once at startup. Unset or blank is
- * the default; anything else must be a positive whole number (a presign TTL, at most S3's one-week
- * limit; the search budget, at most SEARCH_BUDGET_MAX_MS), or the worker does not start: a value
- * that does not parse would otherwise turn the upload cap off (NaN compares false), a TTL that does
- * not parse or is over a week would make every presign throw, and a longer search would outlast
- * the time service-api waits for its answer.
+ * The S3 browser's settings, read from the environment once at startup.
+ *
+ * The numeric ones: unset or blank is the default; anything else must be a positive whole number (a
+ * presign TTL, at most S3's one-week limit; the search budget, at most SEARCH_BUDGET_MAX_MS), or the
+ * worker does not start: a value that does not parse would otherwise turn the upload cap off (NaN
+ * compares false), a TTL that does not parse or is over a week would make every presign throw, and a
+ * longer search would outlast the time service-api waits for its answer.
+ *
+ * The permissions (S3_BROWSER_PERMISSION_*): unset is the default; anything else must be a
+ * permission name, or the worker does not start. Blank is refused too, not taken as the default: a
+ * value someone set and left empty would otherwise check a permission nobody chose.
  */
 export class SettingError extends Error {
   constructor(message: string) {
@@ -38,6 +43,34 @@ export function positiveInteger(env: Env, name: string, unit: string, fallback?:
   return value;
 }
 
+/** A permission name as authz takes it: lowercase letters, digits, `_` and `-`, in segments joined by `:`. */
+const PERMISSION_NAME = /^[a-z0-9_-]+(:[a-z0-9_-]+)*$/;
+export const PERMISSION_NAME_MAX_LENGTH = 60;
+
+/** A permission name from `env[name]`, or `fallback` when it is unset. Blank or anything else that is not a permission name is refused. */
+export function permissionName(env: Env, name: string, fallback: string): string {
+  const raw = env[name];
+  if (raw === undefined) return fallback;
+  const value = raw.trim();
+  if (value.length > PERMISSION_NAME_MAX_LENGTH || !PERMISSION_NAME.test(value)) {
+    throw new SettingError(`${name} must be a permission name (lowercase letters, digits, _ and -, in segments joined by :, at most ${PERMISSION_NAME_MAX_LENGTH} characters), not ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+/** The permission the user who created a link action needs on the link, by what the action does to the bucket. */
+export interface LinkPermissions {
+  /** `list-objects`, `search-objects`, `head-object`, `presign-download`. */
+  read: string;
+  /** `presign-upload`. */
+  write: string;
+  /** `delete-object`, `delete-folder`. */
+  delete: string;
+}
+
+/** The services permission that reads the link for reading its bucket, and the one that changes the link for changing it. */
+export const DEFAULT_LINK_PERMISSIONS: Readonly<LinkPermissions> = { read: "service:link:read", write: "service:link:write", delete: "service:link:write" };
+
 export interface BrowserSettings {
   downloadTtlSeconds: number;
   viewTtlSeconds: number;
@@ -45,9 +78,10 @@ export interface BrowserSettings {
   searchBudgetMs: number;
   /** Undefined: the handler's default (DEFAULT_UPLOAD_MAX_BYTES). */
   uploadMaxBytes?: number;
+  permissions: LinkPermissions;
 }
 
-/** Every numeric S3_BROWSER_* setting, or a SettingError naming the first one that is not valid. */
+/** Every S3_BROWSER_* setting above, or a SettingError naming the first one that is not valid. */
 export function browserSettingsOf(env: Env): BrowserSettings {
   return {
     downloadTtlSeconds: positiveInteger(env, "S3_BROWSER_DOWNLOAD_TTL_SECONDS", "seconds", 300, PRESIGN_MAX_SECONDS),
@@ -55,5 +89,10 @@ export function browserSettingsOf(env: Env): BrowserSettings {
     uploadTtlSeconds: positiveInteger(env, "S3_BROWSER_UPLOAD_TTL_SECONDS", "seconds", 300, PRESIGN_MAX_SECONDS),
     searchBudgetMs: positiveInteger(env, "S3_BROWSER_SEARCH_BUDGET_MS", "milliseconds", 8000, SEARCH_BUDGET_MAX_MS),
     uploadMaxBytes: positiveInteger(env, "S3_BROWSER_UPLOAD_MAX_BYTES", "bytes"),
+    permissions: {
+      read: permissionName(env, "S3_BROWSER_PERMISSION_READ", DEFAULT_LINK_PERMISSIONS.read),
+      write: permissionName(env, "S3_BROWSER_PERMISSION_WRITE", DEFAULT_LINK_PERMISSIONS.write),
+      delete: permissionName(env, "S3_BROWSER_PERMISSION_DELETE", DEFAULT_LINK_PERMISSIONS.delete),
+    },
   };
 }
