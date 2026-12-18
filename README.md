@@ -24,6 +24,7 @@ The service lives under [`aws-s3-bucket/`](./aws-s3-bucket) to keep the repo ope
 │   ├── deployment/                 # OpenTofu module: S3 bucket + versioning + encryption
 │   ├── permissions/                # OpenTofu module: IAM user or role + scoped policy (per link)
 │   ├── specs/requirements/aws/     # OpenTofu module: IAM role the agent assumes for this service
+│   ├── specs/checklist/            # OpenTofu module: optional catalog of suggested checklist items for the deletes (outputs only)
 │   ├── workflows/aws/              # Workflow YAMLs (create/update/delete/link/link-update/unlink)
 │   ├── scripts/aws/                # build_context, do_tofu, write_service_outputs, write_link_outputs, delete_tfstate_bucket
 │   ├── entrypoint/                 # entrypoint/service/link (agent entrypoint)
@@ -127,6 +128,7 @@ Installing it touches the same three layers as registering a service yourself, a
 | infrastructure (AWS credentials) | The IAM role the service assumes | [`aws-s3-bucket/specs/requirements/aws`](./aws-s3-bucket/specs/requirements/aws) |
 | nullplatform (nullplatform API key) | The installation of the package and the agent channel | tofu-modules' `service_package_installation` |
 | bindings | The role under selector `s3` in your IAM provider | your `aws-iam-configuration` provider |
+| nullplatform (nullplatform API key), optional | Suggested checklist items for the S3 browser's deletes, which your organization composes into its own checklist and approval action for service actions | [`aws-s3-bucket/specs/checklist`](./aws-s3-bucket/specs/checklist), with tofu-modules' `approvals/checklist` and `approvals/action` (see [Approval checklist items](#approval-checklist-items)) |
 
 Pick ONE release of this repository (the latest is on its [releases page](https://github.com/nullplatform/services-s-3/releases)) and use its version in both places below: the IAM role is the one the worker of that same release expects.
 
@@ -170,6 +172,50 @@ The service assumes the role it finds under selector `s3` in the IAM provider cl
 Prerequisites: an agent whose `TAGS` match the channel's `tags_selectors`, with `public.ecr.aws/nullplatform/*` in `worker.allowedRegistries` and `np-aws-s3-bucket` in its `worker_orchestrated_packages` (the worker then runs with the agent's identity, the one the role trusts), and an AWS cloud provider exposing `account.region` at the NRN or above it.
 
 The S3 browser's link actions need one more agent channel, to an agent whose AWS identity is on `link_role_trusted_principals` (see [The S3 browser](#the-s3-browser-link-actions)): source `service`, filtered by `service.specification.slug` and by `specification.slug` in the seven action slugs, with `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` set on that agent's worker. The service's own channel then excludes the seven slugs (`specification.slug` `$nin` them). A worker without that account leaves those actions alone, so an agent that gets one by mistake does nothing with it.
+
+## Approval checklist items
+
+[`aws-s3-bucket/specs/checklist`](./aws-s3-bucket/specs/checklist) is an optional catalog of suggested checklist items for the service's write actions. It exports them as its output `checklist_items`, in the format of a checklist specification's `definition.items`, and creates nothing: no checklist specification and no approval action. Which actions to gate, with which items and severities, is the organization's policy: it picks the items it wants from this catalog, from other services' and of its own, and composes them into its own checklist. The service runs the same without it; `specs/requirements/` holds only what the service needs to run.
+
+An NRN holds one approval action per action and dimensions, evaluated by one checklist, and every service action is a `service:action:create`: so the organization keeps one checklist and one approval action for the actions of all its services, and a service that created either would collide with it.
+
+| Item | Applies to | What it asks |
+|---|---|---|
+| `s3_confirm_delete` | `delete-object` | A person confirms the file can be deleted (manual gate) |
+| `s3_confirm_delete_folder` | `delete-folder` | A person confirms the folder can be deleted (manual gate) |
+
+Every id starts with `s3_` and every item applies only to its own action slug, so the items never clash with another service's items nor apply to its actions. The reads match no item. The only input is `severity` (default `major`); to take only some of the items, filter `checklist_items` by `id`. Use the same release as the rest of the installation.
+
+```hcl
+module "s3_approval_items" {
+  source = "git::https://github.com/nullplatform/services-s-3.git//aws-s3-bucket/specs/checklist?ref=vX.Y.Z"
+}
+
+module "service_actions_checklist" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//nullplatform/approvals/checklist?ref=v9.30.0"
+
+  nrn  = var.nrn # the applications' NRN or one above it
+  name = "service-actions"
+  definition = {
+    execution_trigger = "any_approval"
+    # module.postgres_approval_items: the same kind of module, from services-postgresql-k-8-s
+    items = concat(module.s3_approval_items.checklist_items, module.postgres_approval_items.checklist_items)
+  }
+}
+
+module "service_actions_approval" {
+  source = "git::https://github.com/nullplatform/tofu-modules.git//nullplatform/approvals/action?ref=v9.30.0"
+
+  nrn    = var.nrn
+  action = "service:action:create"
+  checklist = {
+    specification_id = module.service_actions_checklist.current_version_id
+    on_fail          = "pending" # a failed checklist waits until the requester cancels or asks for a review
+  }
+}
+```
+
+[`examples/org-stack`](./aws-s3-bucket/specs/checklist/examples/org-stack) has the whole stack, with an item of the organization's own, and how to adopt an approval action for `service:action:create` created by hand: the API refuses a second one at the same NRN and dimensions.
 
 ## How the package is published
 
@@ -215,21 +261,7 @@ The worker reads the action, the link and its service back from service-api (the
 
 `delete-folder` deletes every object under the folder, at any depth (its subfolders and its own marker), in one `DeleteObjects` request: it lists the folder first and refuses one with more than 1000 objects whole (`TOO_MANY_OBJECTS`: delete its subfolders first), and never deletes the link's own root (`ROOT_NOT_ALLOWED`). Keys S3 could not delete fail the action with `NOT_ALL_DELETED` and the counts. On a versioned bucket (`versioning`, on by default) S3 only adds delete markers, so the files can be restored from the bucket's versions. The link's policy already allows it: `s3:ListBucket` on the folder and `s3:DeleteObject`, which S3 checks for every key of a `DeleteObjects`.
 
-**Gating deletes behind an approval.** The package configures no approval: a delete runs once its action is `pending`. To have a person confirm deletes, create an approval action for entity `service:action`, action `service:action:create`, at the applications' NRN (or above it), and associate a checklist specification with **one gate item per delete slug**, `delete-object` and `delete-folder`. A checklist whose items all do not apply approves by itself, so an item that names only `delete-object` lets every `delete-folder` through unconfirmed. The reads match no item and pass without asking anyone.
-
-```json
-{
-  "execution_trigger": "any_approval",
-  "items": [
-    { "id": "confirm_delete", "type": "manual", "behavior": "gate", "severity": "major",
-      "title": "Confirm the file can be deleted",
-      "applies_when": { "action_specification.slug": "delete-object" } },
-    { "id": "confirm_delete_folder", "type": "manual", "behavior": "gate", "severity": "major",
-      "title": "Confirm the folder can be deleted",
-      "applies_when": { "action_specification.slug": "delete-folder" } }
-  ]
-}
-```
+**Gating deletes behind an approval.** The package configures no approval: a delete runs once its action is `pending`. To have a person confirm deletes, the approval action for `service:action:create` at the applications' NRN (or above it) evaluates a checklist with **one gate item per delete slug**, `delete-object` and `delete-folder`, such as the items suggested in [Approval checklist items](#approval-checklist-items). A checklist whose items all do not apply approves by itself, so an item that names only `delete-object` lets every `delete-folder` through unconfirmed. The reads match no item and pass without asking anyone.
 
 The worker runs an action once: an action that already ran, or was refused, is left as it is if it is set back to `pending` (`ACTION_ALREADY_RUN`).
 
