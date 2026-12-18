@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { parametersDigest, replyKeyFingerprint } from "../src/digest";
 import { CLOCK_SKEW_MS, EXECUTE_ACTION, EXECUTION_TIMEOUT_MAX_MS, executionTimeoutOf, isEphemeralPayload, wireCode } from "../src/ephemeral";
-import { LINK_PERMISSION } from "../src/handler";
+import { linkPermission } from "../src/handler";
 import { BROWSER_ACTIONS, EPHEMERAL_ACTIONS } from "../src/protocol";
 import { StoreError } from "../src/s3";
 import { createReplyKey, openSealed } from "../src/seal";
+import { DEFAULT_LINK_PERMISSIONS, browserSettingsOf } from "../src/settings";
 import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, type SetupOptions, baseLink, ephemeralSpecifications, executionOf, fingerprintOf, notificationOf, openAnswer, recordingStore, roleLink, setup } from "./support";
 
 // The S3 browser's reads as ephemeral link actions (ephemeral.ts): the execute call carries a reply
@@ -47,7 +48,7 @@ describe("an execution the worker runs", () => {
       expect(env.actions.get(ran.id)!.results).toEqual({ reply_key_sha256: fingerprintOf(CLIENT.replyKey) });
       // The action is read first: the proof the delivery is genuine, before anything else.
       expect(env.seen[0]).toBe(`action ${ran.id}`);
-      expect(env.asked).toEqual([`u-1 ${LINK_PERMISSION[slug]} ${APP_NRN}`]);
+      expect(env.asked).toEqual([`u-1 ${linkPermission(slug, DEFAULT_LINK_PERMISSIONS)} ${APP_NRN}`]);
     }
   });
 
@@ -264,7 +265,20 @@ describe("refusals: the code alone before the action is verified; no S3 call, no
     const env = ephemeralSetup(undefined, { grants: () => false });
     for (const slug of READS) {
       const ran = await refused(env, slug, {});
-      expect([slug, ran.answer.code, ran.error?.message]).toEqual([slug, "LINK_ACCESS_DENIED", expect.stringContaining(LINK_PERMISSION[slug]!)]);
+      expect([slug, ran.answer.code, ran.error?.message]).toEqual([slug, "LINK_ACCESS_DENIED", expect.stringContaining(linkPermission(slug, DEFAULT_LINK_PERMISSIONS))]);
+    }
+  });
+
+  test("the read permission is the configured one (S3_BROWSER_PERMISSION_READ): a user who holds only service:link:read is refused", async () => {
+    const { permissions } = browserSettingsOf({ S3_BROWSER_PERMISSION_READ: "example:objects:read" });
+    for (const slug of READS) {
+      const env = ephemeralSetup(undefined, { permissions });
+      const ran = await env.execute(slug, PARAMETERS[slug]);
+      expect([slug, ran.answer.ok]).toEqual([slug, true]);
+      expect(env.asked).toEqual([`u-1 example:objects:read ${APP_NRN}`]);
+      const linkOnly = ephemeralSetup(undefined, { permissions, grants: (_user, action) => action === "service:link:read" });
+      const denied = await refused(linkOnly, slug, {});
+      expect([slug, denied.answer.code, denied.error?.message]).toEqual([slug, "LINK_ACCESS_DENIED", expect.stringContaining("it needs example:objects:read on the link")]);
     }
   });
 

@@ -14,6 +14,7 @@ import { EPHEMERAL_ACTIONS, SEALED_ACTIONS, isBrowserAction } from "../src/proto
 import { type AssumeRole, type AssumeRoleRequest, linkRoleArn, linkRoleName } from "../src/role";
 import type { ObjectStore, StaticCredentials, Target } from "../src/s3";
 import { type Sealed, type SealedPayload, createReplyKey, openSealed } from "../src/seal";
+import { DEFAULT_LINK_PERMISSIONS } from "../src/settings";
 
 // Distinctive values: none of these may appear in an output.
 export const KEY_ID = "AKIALINKKEYID0000001";
@@ -217,6 +218,7 @@ export interface SetupOptions extends FakeOptions {
   existing?: string[];
   undeletable?: Record<string, string>;
   uploadMaxBytes?: number;
+  permissions?: HandlerConfig["permissions"];
   linkRole?: HandlerConfig["linkRole"];
   sts?: (request: AssumeRoleRequest) => Promise<StaticCredentials>;
   store?: ObjectStore;
@@ -326,7 +328,7 @@ export function openAnswer(id: string, answer: EphemeralAnswer, privateKey: Uint
   return executed;
 }
 
-export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { allowWrites = false, existing, undeletable, uploadMaxBytes, linkRole = { accountId: ROLE_ACCOUNT }, sts = async () => SESSION, store: given, sealMaxBytes, now = Date.now, ...fakeOptions }: SetupOptions = {}) {
+export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { allowWrites = false, existing, undeletable, uploadMaxBytes, permissions = DEFAULT_LINK_PERMISSIONS, linkRole = { accountId: ROLE_ACCOUNT }, sts = async () => SESSION, store: given, sealMaxBytes, now = Date.now, ...fakeOptions }: SetupOptions = {}) {
   const fake = fakePlatform(links, fakeOptions);
   const recording = recordingStore(existing, undeletable);
   const store = given ?? recording.store;
@@ -334,7 +336,7 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
   const warnings: string[] = [];
   const logs: string[] = [];
   const assumeRole: AssumeRole = async (request) => (assumed.push(request), sts(request));
-  const config: HandlerConfig = { specifications: [...DEFAULT_SPECIFICATIONS], allowWrites, uploadMaxBytes, linkRole, warn: (text) => void warnings.push(text) };
+  const config: HandlerConfig = { specifications: [...DEFAULT_SPECIFICATIONS], allowWrites, uploadMaxBytes, permissions, linkRole, warn: (text) => void warnings.push(text) };
   const handler: BrowserActionHandler = createBrowserActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), claimSettleMs: 0, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
   const ephemeral: EphemeralActionHandler = createEphemeralActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), now, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
 

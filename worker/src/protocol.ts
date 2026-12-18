@@ -27,7 +27,7 @@ export const SEALED_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-object
  * `POST /link/{id}/action/{id}/execute`, and its sealed answer goes back in that same call; the answer
  * is never stored on the action. Their `reply_key` is not a parameter: the execute call carries it,
  * and service-api binds it to the action (ephemeral.ts). `presign-upload` signs a write
- * (`service:link:write`) and stays durable, like the deletes.
+ * (the write permission) and stays durable, like the deletes.
  */
 export const EPHEMERAL_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download"]);
 

@@ -7,6 +7,7 @@ import { BROWSER_ACTIONS, EPHEMERAL_ACTIONS } from "../src/protocol";
 import { createWorker } from "../src/plugin";
 import { createS3, type ObjectStore, type Target } from "../src/s3";
 import { createReplyKey } from "../src/seal";
+import { browserSettingsOf } from "../src/settings";
 import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, ephemeralSpecifications, notificationOf, recordingStore, roleLink, setup } from "./support";
 
 // The link-action lifecycle of the S3 browser (browserAction.ts): which deliveries it leaves alone,
@@ -706,5 +707,44 @@ describe("routing: bash never sees the seven", () => {
     }
     expect(isBrowserActionPayload({ specification: { slug: "create-s3-bucket-link" } })).toBe(false);
     expect(isBrowserActionPayload({ slug: "list-objects", specification: { slug: "connect" } })).toBe(false);
+  });
+});
+
+describe("the permission each action needs of its creator", () => {
+  const WRITE_SLUGS = new Set(["presign-upload", "delete-object", "delete-folder"]);
+  const writable = (options: Parameters<typeof setup>[1] = {}) => setup({ "lnk-1": baseLink({ attributes: { access_level: "read-write" } }) }, { allowWrites: true, existing: ["docs/a.txt"], ...options });
+
+  test("unset: service:link:read for the four reads, service:link:write for the upload and both deletes", async () => {
+    for (const slug of BROWSER_ACTIONS) {
+      const env = writable({ permissions: browserSettingsOf({}).permissions });
+      const ran = await env.run(slug, PARAMETERS[slug]);
+      expect([slug, ran.outcome.status]).toEqual([slug, "success"]);
+      expect(env.asked).toEqual([`u-1 ${WRITE_SLUGS.has(slug) ? "service:link:write" : "service:link:read"} ${APP_NRN}`]);
+    }
+  });
+
+  test("set through S3_BROWSER_PERMISSION_*: the reads ask the read one, the upload the write one, the deletes the delete one", async () => {
+    const { permissions } = browserSettingsOf({ S3_BROWSER_PERMISSION_READ: "example:objects:read", S3_BROWSER_PERMISSION_WRITE: "example:objects:write", S3_BROWSER_PERMISSION_DELETE: "example:objects:delete" });
+    const needs: Record<string, string> = {
+      "list-objects": "example:objects:read",
+      "search-objects": "example:objects:read",
+      "head-object": "example:objects:read",
+      "presign-download": "example:objects:read",
+      "presign-upload": "example:objects:write",
+      "delete-object": "example:objects:delete",
+      "delete-folder": "example:objects:delete",
+    };
+    for (const slug of BROWSER_ACTIONS) {
+      const env = writable({ permissions });
+      const ran = await env.run(slug, PARAMETERS[slug]);
+      expect([slug, ran.outcome.status]).toEqual([slug, "success"]);
+      expect(env.asked).toEqual([`u-1 ${needs[slug]} ${APP_NRN}`]);
+      // A user who holds only the link permissions is refused: they are no longer the ones checked.
+      const linkOnly = writable({ permissions, grants: (_user, action) => action.startsWith("service:link:") });
+      const refused = await linkOnly.run(slug, PARAMETERS[slug]);
+      expect([slug, refused.outcome]).toEqual([slug, expect.objectContaining({ status: "failed", code: "LINK_ACCESS_DENIED" })]);
+      expect(refused.error?.message).toContain(`it needs ${needs[slug]} on the link`);
+      expect(linkOnly.calls).toEqual([]);
+    }
   });
 });

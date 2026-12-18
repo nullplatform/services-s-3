@@ -167,7 +167,8 @@ the link and the service from service-api, and never uses the parameters, servic
    skip the settle: a duplicate read is harmless.
 5. **Writes** need `S3_BROWSER_ALLOW_WRITES=1` (`WRITES_DISABLED`), and an upload at most `S3_BROWSER_UPLOAD_MAX_BYTES`
    (`UPLOAD_TOO_LARGE`).
-6. **Permission.** The action's creator holds the permission in the table above at the link's own `entity_nrn`
+6. **Permission.** The action's creator holds the permission in the table above (unless `S3_BROWSER_PERMISSION_*` names
+   another, see [Environment](#environment)) at the link's own `entity_nrn`
    (`GET /authz?nrn=&action=&user_id=`, never cached): the same check the services API makes to read or change the
    link. service-api itself only asks `service:action:create` to create the action. Anything but `{granted: true}` is
    `LINK_ACCESS_DENIED`; a check that cannot be made is `PERMISSION_CHECK_FAILED`.
@@ -283,9 +284,15 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 | `S3_BROWSER_UPLOAD_TTL_SECONDS` | upload form lifetime, default 300, at most 604800; capped at the role session |
 | `S3_BROWSER_UPLOAD_MAX_BYTES` | largest file an upload form is signed for, default 104857600 (100 MiB) |
 | `S3_BROWSER_SEARCH_BUDGET_MS` | how long one `search-objects` keeps asking S3 for more keys before it answers with what it found, default 8000, at most 10000 (half of the 20 s service-api waits for the answer) |
+| `S3_BROWSER_PERMISSION_READ` | permission the creator of `list-objects`, `search-objects`, `head-object` or `presign-download` needs on the link, default `service:link:read` |
+| `S3_BROWSER_PERMISSION_WRITE` | permission the creator of `presign-upload` needs on the link, default `service:link:write` |
+| `S3_BROWSER_PERMISSION_DELETE` | permission the creator of `delete-object` or `delete-folder` needs on the link, default `service:link:write` (the write one) |
 
 The five numeric settings above take a positive whole number (the three lifetimes at most 604800, S3's limit for a presigned URL, and the search budget at most 10000); unset or blank is the default. Any other value (`100MB`,
 `5m`, `0`) stops the worker at startup with `[s3-browser] not starting: <variable> must be a positive whole number …`.
+The three permissions take a permission name: lowercase letters, digits, `_` and `-`, in segments joined by `:`, at most
+60 characters; unset is the default. Blank or any other value stops the worker at startup with
+`[s3-browser] not starting: <variable> must be a permission name …`.
 
 ## Develop
 
