@@ -53,11 +53,9 @@ export interface LinkAction {
   results?: Record<string, unknown> | null;
   /** The user service-api recorded as the action's creator. */
   created_by?: string | null;
-  /** When service-api last changed the action: for a sync one in `in_progress`, when its execution started. */
-  updated_at?: string | null;
 }
 
-/** What the worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged into what is stored. */
+/** What the worker reports on a link action (`PATCH /link/{id}/action/{id}`); `results` is merged into what is stored, and replaces it when a sync action ends. */
 export interface LinkActionReport {
   status?: "in_progress" | "success" | "failed";
   results?: Record<string, unknown>;
@@ -75,6 +73,12 @@ export interface Platform {
   listLinkActionSpecifications(linkSpecificationId: string, options?: { fresh?: boolean }): Promise<ActionSpecification[]>;
   /** Reports status, results and messages of a link action. */
   updateLinkAction(linkId: string, actionId: string, report: LinkActionReport): Promise<void>;
+  /**
+   * Takes a sync action for this run, `pending` to `in_progress`, and returns it as claimed, with the
+   * parameters and the execution input to run with. service-api lets one caller through, and only while
+   * the execute call that reserved the run still waits: a 409 otherwise. Any failure but a 4xx may come after the claim was stored.
+   */
+  claimSyncAction(linkId: string, actionId: string): Promise<LinkAction>;
   /** Whether a user holds a platform action at an NRN (`GET /authz?nrn=&action=&user_id=`). Never cached. */
   isActionGranted(userId: string, action: string, nrn: string): Promise<boolean>;
 }
@@ -140,11 +144,12 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
    * A PATCH of a link action. The answer's body is not quoted in the error: service-api's
    * validation errors can echo the results, and the worker's log never holds them.
    */
-  async function patch(path: string, body: unknown): Promise<void> {
+  async function patch(path: string, body: unknown): Promise<Response> {
     const response = await fetchImpl(`${base}${path}`, { method: "PATCH", headers: { authorization: `Bearer ${await token()}`, "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(body) });
     if (response.status === 404) throw new PlatformError(`${path} not found`, 404, "NOT_FOUND");
     if (response.status === 403) throw new PlatformError(`${path} may not be updated by this worker`, 403, "FORBIDDEN");
-    if (!response.ok) throw new PlatformError(`PATCH ${path} answered HTTP ${response.status}`);
+    if (!response.ok) throw new PlatformError(`PATCH ${path} answered HTTP ${response.status}`, response.status < 500 ? response.status : 502);
+    return response;
   }
 
   const linkActionPath = (linkId: string, actionId: string) => `/link/${encodeURIComponent(linkId)}/action/${encodeURIComponent(actionId)}`;
@@ -161,7 +166,8 @@ export function createPlatform({ apiUrl = "https://api.nullplatform.com", apiKey
       if (uncached) cache.set(path, { value: page, expiresAt: now() + specificationTtlMs });
       return page.results ?? [];
     },
-    updateLinkAction: (linkId, actionId, report) => patch(linkActionPath(linkId, actionId), report),
+    updateLinkAction: async (linkId, actionId, report) => void (await patch(linkActionPath(linkId, actionId), report)),
+    claimSyncAction: async (linkId, actionId) => (await (await patch(linkActionPath(linkId, actionId), { status: "in_progress" })).json()) as LinkAction,
     // authz answers `{ granted }` with a 200 either way; only an explicit true is a yes.
     isActionGranted: async (userId, action, nrn) =>
       (await fresh<{ granted?: unknown }>(`/authz?nrn=${encodeURIComponent(nrn)}&action=${encodeURIComponent(action)}&user_id=${encodeURIComponent(userId)}`)).granted === true,

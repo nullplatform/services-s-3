@@ -17,7 +17,7 @@ does not carry a link role's session credentials ([`src/s3.ts`](src/s3.ts)).
 src/index.ts          environment → createWorker → main (describe, exec or gRPC serve)
 src/plugin.ts         definePlugin: the three routes; keeps the delivered document for the bash route
 src/browserAction.ts  the link-action lifecycle: verify, claim, run, seal, report
-src/syncAction.ts     a sync read's execution: verify, run, seal, answer
+src/syncAction.ts     a sync read's execution: verify, claim, run, seal, close, answer
 src/handler.ts        the checks and operations: permission, link open, writes, bucket and prefix, the link's role, scrubbing
 src/protocol.ts       the seven actions and their parameters
 src/seal.ts           sealed results v1 (X25519 + HKDF-SHA256 + AES-256-GCM)
@@ -62,43 +62,64 @@ The four reads (`list-objects`, `search-objects`, `head-object`, `presign-downlo
 `"annotations": { "execution": "sync", "persist_result": false, "timeout_ms": 20000 }` in their specifications. The
 explorer creates the action as any other, with its parameters alone (no reply key among them); service-api does not
 notify the agent when it becomes `pending` (after any approval). Whenever its creator wants the answer, later and from
-any tab, the explorer makes a fresh X25519 key pair and executes the action, once, sending the public key as
-`reply_key` in the call's `execution_input`. In the same step that starts the execution, service-api stores that input
-on the action. The answer is never stored:
+any tab, the explorer makes a fresh X25519 key pair and executes the action, sending the public key as `reply_key` in
+the call's `execution_input`. service-api reserves the run for that call, storing the input on the action, which stays
+`pending` until this worker claims it. The worker also ends it. The answer is never stored:
 
 ```
 explorer ── POST /link/{id}/action {specification_id, parameters} ──▶ service-api: pending | pending_create (approval)
-explorer ── POST /link/{id}/action/{actionId}/execute {execution_input: {reply_key}} ──▶ service-api: creator? pending → in_progress + results.execution_input (one caller wins)
-service-api ── sync notification, source service, responder_only, response not stored, identifiers only ──▶ agent ──▶ this worker
-worker ── GET the action, the link, its action specifications ── /authz ── link's service ── STS AssumeRole ──▶ S3
+explorer ── POST /link/{id}/action/{actionId}/execute {execution_input: {reply_key}} ──▶ service-api: creator? pending + results {execution_input, execution_expires_at} (one caller wins)
+service-api ── sync notification, source service, responder_only, response not stored, identifiers and execution_expires_at ──▶ agent ──▶ this worker
+worker ── GET the action, the link, its action specifications ── /authz ── link's service ── PATCH in_progress ── STS AssumeRole ──▶ S3
+worker ── PATCH success | failed {error: {code}} ──▶ service-api
 worker ── stdout {sealed} | {error: {code}, sealed?} ──▶ agent ──▶ notifications-api ──▶ service-api ──▶ explorer (same HTTP call)
 ```
 
 The delivery carries identifiers: the action `id`, `link.id`, the specification ids and slugs, `created_by` and
-`requested_by` (who called execute). Never the parameters or the reply key. Per delivery
-([`src/syncAction.ts`](src/syncAction.ts)), failing closed, every refusal an answer (`error.code`):
+`requested_by` (who called execute); and `execution_expires_at`, the expiry of the run it is for. Never the parameters
+or the reply key. Per delivery ([`src/syncAction.ts`](src/syncAction.ts)), failing closed, every refusal an answer (`error.code`):
 
 1. Every `action: "service:action:execute"` is this route's, whatever its slug: none reaches the durable route or bash.
    A worker without `S3_BROWSER_LINK_ROLE_ACCOUNT_ID` answers `LINK_ROLE_NOT_CONFIGURED` without a call. A delivery
    without a valid action id, link id or `requested_by` answers `BAD_REQUEST` without a call.
-2. An action id is taken in this process before the first await (`ALREADY_TAKEN` for a second delivery).
-3. `GET /link/{id}/action/{id}`: this link's (`NOT_A_BROWSER_ACTION`), `in_progress` (`ACTION_NOT_IN_PROGRESS`),
-   created by `requested_by` (`NOT_ACTION_CREATOR`), with a `results.execution_input.reply_key` of 43 base64url
-   characters (`BAD_REQUEST`). The parameters and the reply key come from this read only, never from the delivery.
+2. A run, the action id with its `execution_expires_at`, is taken in this process before the first await
+   (`ALREADY_TAKEN` for a second delivery of it).
+3. `GET /link/{id}/action/{id}`: this link's (`NOT_A_BROWSER_ACTION`), `pending` (`ACTION_NOT_PENDING`) and created by
+   `requested_by` (`NOT_ACTION_CREATOR`; `LINK_ACCESS_DENIED` when it names no creator). Its
+   `results.execution_expires_at` is exactly the delivery's (`ACTION_EXPIRED`: a delivery that arrives late never takes
+   the run a later execute call reserved), and its `results.execution_input.reply_key` is usable: canonical, not a
+   low-order point (`BAD_REQUEST`; the next execute call brings another key).
 4. Its specification, by id among the link specification's: one of the four reads (`NOT_A_BROWSER_ACTION`) whose
    annotations say `execution: sync` and `persist_result: false` (`ACTION_NOT_SYNC`; a cached copy that does not is read
-   again). The action moved to `in_progress` no longer ago than the specification's `timeout_ms` (15 s without one, as service-api) plus
-   5 s for clock differences (`ACTION_EXPIRED`): an execution service-api stopped waiting for is never served. The link
-   is open (`LINK_NOT_READY`).
-5. The reply key is usable (canonical, not a low-order point) and the parameters follow the action's rules, with no
-   `reply_key` among them (`BAD_REQUEST`); then `/authz`, the link's role and the operation, exactly as for a durable
-   action (below).
+   again). The link is open (`LINK_NOT_READY`).
+5. `/authz`, the link's recorded role and its service's bucket, as for a durable action (below), without reaching AWS.
+6. **Claim.** `PATCH {status: in_progress}`. service-api accepts it only from `pending` and while the execute call that
+   reserved the run waits, by its own clock; a 409 is `CLAIM_LOST`. The parameters and the
+   `results.execution_input.reply_key` the read runs with are the ones this PATCH answers, never the delivery's. When
+   the checks took so long that the answer could not arrive (the specification's `timeout_ms`, 15 s without one as
+   service-api, less 2 s), the action is not claimed (`ACTION_EXPIRED`). A claim without a clear answer (a transport
+   error, a 5xx, or nothing in 5 s) may have been stored, so the action is read again, with retries in the time left:
+   `in_progress` with the delivery's `execution_expires_at` is this run's claim, and the read runs with that row's
+   parameters and reply key; `pending` with it is claimed again; anything else is `CLAIM_LOST`. If the action cannot be
+   read, nothing runs, and the answer is that failure's code.
+7. The parameters follow the action's rules, with no `reply_key` among them (`BAD_REQUEST`); then the link's
+   role is assumed and the operation runs, exactly as for a durable action.
+8. **Close, before answering.** `PATCH {status: success}`, or `{status: failed, results: {error: {code}}}`: never the
+   answer. A PATCH that fails in transport, with a 5xx, or takes over 5 s, is tried again with a short backoff (250 ms,
+   doubling up to 1 s) until the time to answer runs out; a 4xx is not. An action that cannot be closed is logged and
+   the answer goes out all the same; the read does not run again.
 
-A refusal in steps 1 to 4 carries the code alone. From step 5 on, the answer, or a failure's details, is sealed to the
+What a failure does to the action:
+
+| The action | Codes |
+|---|---|
+| stays as it is, and can be executed again if `pending`: nothing ran | steps 1 to 4 and 6: `LINK_ROLE_NOT_CONFIGURED`, `BAD_REQUEST` (a malformed delivery, or no usable reply key), `ALREADY_TAKEN`, `NOT_FOUND`, `NOT_A_BROWSER_ACTION`, `ACTION_NOT_PENDING`, `LINK_ACCESS_DENIED` (no creator), `NOT_ACTION_CREATOR`, `ACTION_NOT_SYNC`, `LINK_NOT_READY`, `CLAIM_LOST`, `ACTION_EXPIRED`; step 5: `LINK_ROLE_MISSING`, `LINK_ROLE_MISMATCH`, `NO_BUCKET`, `NO_BUCKET_REGION`; anywhere before the claim, a service-api call that failed (`PLATFORM`, `PERMISSION_CHECK_FAILED`, `NO_CREDENTIALS`, `LINK_NOT_FOUND`, `FORBIDDEN`, `WORKER`); after a claim without a clear answer, the action may be `in_progress` |
+| is claimed and ends `failed` | a refusal no retry changes: `LINK_ACCESS_DENIED` (the permission), `NOT_A_BUCKET`, `BAD_REQUEST` (the parameters), `OUTSIDE_PREFIX`; a run that failed: `LINK_ROLE_DENIED`, `RESULT_TOO_LARGE`, any S3 or STS error, `WORKER` |
+
+A refusal in steps 1 to 4 and 6 carries the code alone. Otherwise the answer, or a failure's details, is sealed to the
 action's reply key (seal v1, bound to the action id). `error.code` is always `^[A-Z][A-Z0-9_]{0,63}$`: the worker's own
 codes as they are, an AWS error name in upper snake case (`NoSuchKey` → `NO_SUCH_KEY`; the original is in the sealed
-details). It never comes with a message in clear. Nothing is PATCHed: service-api ends the action `success` or `failed`
-from the answer, and accepts only what the specification's `results.schema` declares, `sealed` and nothing else.
+details). It never comes with a message in clear. service-api returns the answer in the execute call, and accepts only what the specification's `results.schema` declares, `sealed` and nothing else.
 
 `presign-upload` signs a write and stays async, on the durable route, like the deletes. The durable route leaves an
 action of a sync specification alone (`ACTION_IS_SYNC`). The channel is the package's usual one (source `service`). The
@@ -237,7 +258,7 @@ shared test vector (Bun's node:crypto passes it). The plaintext is capped at 512
 PATCH stays under service-api's 1 MiB default body limit after base64url. A late or duplicate run seals to a key the tab already dropped: nobody can open it.
 
 **In clear on the action:** its parameters (object keys, prefixes and search text, and a durable read's reply key, a
-public key), a sync read's `results.execution_input` while it runs (its reply key), `created_by`, status and timestamps, the claim token, a generic message and, on failure, `results.error.code`.
+public key), a sync read's `results.execution_input` until it ends (its reply key), `created_by`, status and timestamps, the claim token, a generic message and, on failure, `results.error.code`.
 `delete-object`'s `key`, `status` and `message` are in clear too, and so are `delete-folder`'s `prefix`, `status`,
 counts and `message` (never a key of the folder): they hold no data, and their approval can outlive the tab (and the
 private key) that asked. Presigned URLs and upload forms are sealed and short: downloads 300 s,
@@ -247,14 +268,16 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 
 ### Limits
 
-- **No compare-and-set on service-api.** A PATCH is a read-merge-write with no version, so the claim is as strong as
+- **No compare-and-set for the async actions.** Their PATCH is a read-merge-write with no version, so the claim is as strong as
   reads around a write make it. Two deliveries that both read `pending` can both run a read (harmless: only the
   claim still stored reports) and, in a narrow window the settle does not close, a delete (the same key or folder
   deleted twice).
+- **A sync read can stay `in_progress`**, as an async action can: when its worker dies after the claim, or when
+  service-api does not answer until the time to answer runs out.
 - **A folder delete is not atomic.** It deletes what it listed: an object written under the folder after the listing
   stays, and keys S3 refuses one by one leave the folder in part (`NOT_ALL_DELETED`). On a versioned bucket it only
   adds delete markers (the files can be restored from the bucket's versions); on an unversioned one it is final.
-- **Results are merged, never cleared.** service-api merges results, so the worker can add to them but not take them
+- **An async action's results are merged, never cleared.** service-api merges them, so the worker can add to them but not take them
   away. That is why reads are sealed, and what makes "no results yet" mean "never ran".
 - **The permission check leans on authz answering about another user** (`GET /authz?…&user_id=`). If authz restricts
   it, every action fails closed with `PERMISSION_CHECK_FAILED`. The check is about the user who created the action, so a
@@ -281,7 +304,7 @@ worker, and no session value reaches a message, an error or the log (S3 and STS 
 | `S3_BROWSER_VIEW_TTL_SECONDS` | lifetime of a `presign-download` with `disposition: inline`, default 60, at most 604800; capped the same way |
 | `S3_BROWSER_UPLOAD_TTL_SECONDS` | upload form lifetime, default 300, at most 604800; capped at the role session |
 | `S3_BROWSER_UPLOAD_MAX_BYTES` | largest file an upload form is signed for, default 104857600 (100 MiB) |
-| `S3_BROWSER_SEARCH_BUDGET_MS` | how long one `search-objects` keeps asking S3 for more keys before it answers with what it found, default 8000, at most 10000 (half of the 20 s service-api waits for the answer) |
+| `S3_BROWSER_SEARCH_BUDGET_MS` | how long one `search-objects` keeps asking S3 for more keys before it answers with what it found, default 8000, at most 10000 (half of the 20 s service-api waits for the answer; the other half also holds the claim and the close) |
 
 The five numeric settings above take a positive whole number (the three lifetimes at most 604800, S3's limit for a presigned URL, and the search budget at most 10000); unset or blank is the default. Any other value (`100MB`,
 `5m`, `0`) stops the worker at startup with `[s3-browser] not starting: <variable> must be a positive whole number …`.

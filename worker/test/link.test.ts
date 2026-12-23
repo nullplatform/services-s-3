@@ -521,6 +521,16 @@ describe("platform: service-api", () => {
     await expect(client.getLinkAction("lnk-1", "missing")).rejects.toMatchObject({ status: 404 });
   });
 
+  test("claims a sync action with its status alone, and returns the action service-api answers; a refusal keeps its status", async () => {
+    const claimed = { id: "act-1", status: "in_progress", parameters: { prefix: "docs/" }, results: { execution_input: { reply_key: CLIENT.replyKey } } };
+    const { seen, client } = recording((url) => new Response(url.includes("taken") ? "{}" : url.includes("unreadable") ? "" : JSON.stringify(claimed), { status: url.includes("taken") ? 409 : 200 }));
+    expect(await client.claimSyncAction("lnk-1", "act-1")).toEqual(claimed as never);
+    expect(seen).toEqual([{ method: "PATCH", url: "https://api.test/link/lnk-1/action/act-1", body: { status: "in_progress" } }]);
+    // An answer that cannot be read is a failure: the caller reads the action to know whether it was claimed.
+    await expect(client.claimSyncAction("lnk-1", "unreadable")).rejects.toThrow();
+    await expect(client.claimSyncAction("lnk-1", "taken")).rejects.toMatchObject({ status: 409 });
+  });
+
   test("a refused PATCH does not quote service-api's answer, which can echo the results", async () => {
     const { client } = recording(() => new Response(JSON.stringify({ message: "results.sealed.ct is invalid: secret-looking-value" }), { status: 400 }));
     const error = await client.updateLinkAction("lnk-1", "act-1", { status: "success", results: { sealed: {} } }).catch((caught: unknown) => caught as Error);

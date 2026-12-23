@@ -1,9 +1,9 @@
 /**
- * The S3 browser's checks and operations, which browserAction.ts runs in order for every action:
+ * The S3 browser's checks and operations, which browserAction.ts and syncAction.ts run for every action:
  * the user who created the action holds the link's permission for it (checkPermission), the link
  * is open (checkOpen), writes are on and fit (checkWrites), the bucket comes only from the link's
- * service and stays under its `path_prefix` (scopeOf), S3 is opened only with a short session of
- * the link's own IAM role (resolveRole), and no credential leaves in an error (scrub).
+ * service (locateBucket) and stays under its `path_prefix`, S3 is opened only with a short session of
+ * the link's own IAM role (openBucket), and no credential leaves in an error (scrub).
  */
 import { type Action, type Command, CommandError, FOLDER_ACTIONS } from "./protocol";
 import { type Link, type Platform, PlatformError, resolveBucket } from "./platform";
@@ -60,7 +60,7 @@ export const OPEN_LINK_STATUSES: ReadonlySet<string> = new Set(["active", "updat
  * link's own NRN: the same check the services API makes to read or change the link. A check that
  * cannot be made refuses, as a worker failure.
  */
-export async function checkPermission(platform: Platform, command: Command, link: Link, linkId: string, actorId: string): Promise<void> {
+export async function checkPermission(platform: Platform, command: Pick<Command, "action">, link: Link, linkId: string, actorId: string): Promise<void> {
   const permission = LINK_PERMISSION[command.action];
   if (typeof link.entity_nrn !== "string" || !link.entity_nrn) throw new CommandError(`link ${linkId} has no NRN to check permissions at`, 403, "LINK_ACCESS_DENIED");
   let granted: boolean;
@@ -87,14 +87,11 @@ export function checkWrites(command: Command, config: HandlerConfig): void {
 }
 
 /**
- * The bucket from the link's service only; reads and writes stay under the link's `path_prefix`,
- * and a folder delete strictly inside it; writes need a write access level.
+ * Reads and writes stay under the link's `path_prefix`, and a folder delete strictly inside it;
+ * writes need a write access level.
  */
-async function scopeOf(platform: Platform, link: Link, linkId: string, command: Command, config: HandlerConfig): Promise<{ bucket: string; region: string }> {
+function checkScope(command: Command, link: Link, linkId: string): void {
   const attributes = link.attributes ?? {};
-  if (link.service_id === undefined || link.service_id === null || link.service_id === "") throw new CommandError(`link ${linkId} has no service`, 409, "LINK_NOT_READY");
-  const resolved = await resolveBucket(platform, String(link.service_id), config.specifications);
-
   const pathPrefix = normalisePathPrefix(attributes.path_prefix);
   if (pathPrefix) {
     const folder = FOLDER_ACTIONS.has(command.action);
@@ -105,7 +102,6 @@ async function scopeOf(platform: Platform, link: Link, linkId: string, command: 
   // Without a path prefix the root is the bucket's, which no folder prefix (never empty) can be.
   if (command.action === "delete-folder" && command.prefix === pathPrefix) throw new CommandError(`prefix is the link's root ${pathPrefix}: the S3 browser never deletes a link's whole folder`, 403, "ROOT_NOT_ALLOWED");
   if (WRITE_ACTIONS.has(command.action) && !WRITE_LEVELS.has(String(attributes.access_level ?? ""))) throw new CommandError(`link ${linkId} does not allow writes (access level ${String(attributes.access_level ?? "unknown")})`, 403, "WRITE_NOT_ALLOWED");
-  return { bucket: resolved.bucket, region: resolved.region };
 }
 
 /** The worker's own AWS identity is missing or broken: not the link's doing. */
@@ -125,21 +121,35 @@ function assumeRoleError(error: unknown, linkId: string, roleArn: string, warn: 
   return new StoreError(`STS AssumeRole for link ${linkId} failed: ${name} (details in the worker's log)`, WORKER_CREDENTIAL_ERRORS.has(name) ? 500 : 502, name);
 }
 
+/** Where a link's bucket is, and the role that opens it. */
+export interface BucketPlace {
+  roleArn: string;
+  bucket: string;
+  region: string;
+}
+
 /**
  * The link's role, never its keys: the application's access key is not read, and the worker has no
  * way to use it. The role is rebuilt from the link id in the configured account, never taken from
- * the link (a recorded `role_arn` that differs is refused), and assumed only after every link
- * check passed, for one short session named after the action. A link with no recorded role is
+ * the link (a recorded `role_arn` that differs is refused). A link with no recorded role is
  * refused: the service creates the role only while the installation lists the S3 browser's
  * principal in link_role_trusted_principals, and a link made before that gets it on its next update.
+ * The bucket comes from the link's service only. Nothing here reaches AWS.
  */
-export async function resolveRole(platform: Platform, command: Command, config: HandlerConfig, secrets: string[], assumeRole: AssumeRole, link: Link, linkId: string, actionId: string): Promise<Target> {
+export async function locateBucket(platform: Platform, config: HandlerConfig, link: Link, linkId: string): Promise<BucketPlace> {
   const recorded = link.attributes?.role_arn;
   if (typeof recorded !== "string" || !recorded) throw new CommandError(`the S3 browser is not configured for link ${linkId}: the link has no IAM role yet. The service creates it when the link is created or updated while the installation trusts the S3 browser (link_role_trusted_principals); an existing link gets it on its next update`, 409, "LINK_ROLE_MISSING");
   const roleArn = linkRoleArn(linkId, config.linkRole);
   if (!roleArn) throw new CommandError(`link ${linkId} is browsed through an IAM role, but this worker has no valid link role account (S3_BROWSER_LINK_ROLE_ACCOUNT_ID)`, 409, "LINK_ROLE_NOT_CONFIGURED");
   if (recorded !== roleArn) throw new CommandError(`link ${linkId} records role ${recorded}, not ${roleArn}`, 403, "LINK_ROLE_MISMATCH");
-  const { bucket, region } = await scopeOf(platform, link, linkId, command, config);
+  if (link.service_id === undefined || link.service_id === null || link.service_id === "") throw new CommandError(`link ${linkId} has no service`, 409, "LINK_NOT_READY");
+  const { bucket, region } = await resolveBucket(platform, String(link.service_id), config.specifications);
+  return { roleArn, bucket, region };
+}
+
+/** The link's role assumed, only after every link check passed, for one short session named after the action. */
+export async function openBucket({ roleArn, bucket, region }: BucketPlace, command: Command, config: HandlerConfig, secrets: string[], assumeRole: AssumeRole, link: Link, linkId: string, actionId: string): Promise<Target> {
+  checkScope(command, link, linkId);
   let credentials: StaticCredentials;
   const requestedAt = Date.now();
   try {
@@ -152,6 +162,11 @@ export async function resolveRole(platform: Platform, command: Command, config: 
   // Known to the caller's scrubber from here on, whatever fails next.
   for (const value of [credentials.accessKeyId, credentials.secretAccessKey, credentials.sessionToken]) if (typeof value === "string" && value) secrets.push(value);
   return { bucket, region, credentials };
+}
+
+/** A durable action's target: the link's bucket, located and opened. */
+export async function resolveRole(platform: Platform, command: Command, config: HandlerConfig, secrets: string[], assumeRole: AssumeRole, link: Link, linkId: string, actionId: string): Promise<Target> {
+  return openBucket(await locateBucket(platform, config, link, linkId), command, config, secrets, assumeRole, link, linkId, actionId);
 }
 
 /** The same error with every secret removed from its message. */

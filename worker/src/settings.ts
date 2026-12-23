@@ -21,8 +21,8 @@ export const PRESIGN_MAX_SECONDS = 604_800;
 /**
  * The longest one `search-objects` keeps asking S3 for more keys. It is a sync read: service-api
  * waits its specification's `timeout_ms` (20 s) for the whole answer, so the search gets at most half
- * of it, and the other half is for the checks before it, the S3 page that runs past the budget, and
- * the seal. A longer budget would be cut off by that wait, and the answer would never be read.
+ * of it, and the other half is for the checks and the claim before it, the S3 page that runs past the
+ * budget, the seal, and the PATCH that ends the action. A longer budget would be cut off by that wait, and the answer would never be read.
  */
 export const SEARCH_BUDGET_MAX_MS = 10_000;
 
