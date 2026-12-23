@@ -38,7 +38,7 @@ export interface Specification {
   name?: string;
 }
 
-/** A link action specification: its `annotations` say whether it runs as an ephemeral action (protocol.ts). */
+/** A link action specification: its `annotations` say whether it runs as a sync action (protocol.ts). */
 export interface ActionSpecification extends Specification {
   annotations?: Record<string, unknown> | null;
 }
@@ -53,7 +53,7 @@ export interface LinkAction {
   results?: Record<string, unknown> | null;
   /** The user service-api recorded as the action's creator. */
   created_by?: string | null;
-  /** When service-api last changed the action: for an ephemeral one in `in_progress`, when its execution started. */
+  /** When service-api last changed the action: for a sync one in `in_progress`, when its execution started. */
   updated_at?: string | null;
 }
 

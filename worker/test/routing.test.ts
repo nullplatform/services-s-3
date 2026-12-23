@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
 import type { BrowserOutcome } from "../src/browserAction";
-import type { EphemeralAnswer } from "../src/ephemeral";
+import type { SyncAnswer } from "../src/syncAction";
 import { createWorker } from "../src/plugin";
 
 // Which route answers what, through the SDK's own transport (`handle`, what exec runs): the S3
@@ -12,7 +12,7 @@ import { createWorker } from "../src/plugin";
 const ENV = { NP_SCOPE_ENTRYPOINT: "/app/pkg/aws-s3-bucket/entrypoint/entrypoint", NP_SERVICE_PATH: "/app/pkg/aws-s3-bucket", NP_API_KEY: "agent-key", HOME: "/home/app" };
 const SEVEN = ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload", "delete-object", "delete-folder"];
 
-function setup({ browser = async (payload: Record<string, unknown>): Promise<BrowserOutcome> => ({ action_id: String(payload.id), status: "success", message: "done" }), ephemeral = async (_payload: Record<string, unknown>): Promise<EphemeralAnswer> => ({ ok: true, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }), exitCode = 0 } = {}) {
+function setup({ browser = async (payload: Record<string, unknown>): Promise<BrowserOutcome> => ({ action_id: String(payload.id), status: "success", message: "done" }), sync = async (_payload: Record<string, unknown>): Promise<SyncAnswer> => ({ sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }), exitCode = 0 } = {}) {
   const spawned: Array<{ argv: string[]; env: Record<string, string | undefined> }> = [];
   const handled: Array<Record<string, unknown>> = [];
   const executed: Array<Record<string, unknown>> = [];
@@ -26,7 +26,7 @@ function setup({ browser = async (payload: Record<string, unknown>): Promise<Bro
     sources: ["service", "telemetry"],
     commandTypes: ["scope", "service", "action"],
     browser: async (payload) => (handled.push(payload), browser(payload)),
-    ephemeral: async (payload) => (executed.push(payload), ephemeral(payload)),
+    sync: async (payload) => (executed.push(payload), sync(payload)),
     bridge: { ...bridgeConfigOf(ENV), spawn, mirror: { stdout: () => {}, stderr: () => {} } },
   });
   const log: Logger = { debug: () => {}, info: (m) => void logged.push(`info ${m}`), warn: (m) => void logged.push(`warn ${m}`), error: (m) => void logged.push(`error ${m}`) };
@@ -73,29 +73,30 @@ describe("routing: the S3 browser's link actions", () => {
   });
 });
 
-/** An ephemeral action's execution as service-api delivers it synchronously: identifiers, and the reply key the execute call carried. */
+/** A sync action's execution as service-api delivers it: identifiers only. */
 const execution = (slug: string, extra: Record<string, unknown> = {}) => ({
-  notification: { id: "act-1", action: "service:action:execute", type: "custom", created_by: "u-1", requested_by: "u-1", parameters_digest: "0".repeat(64), reply_key: "A".repeat(43), specification: { id: "as-1", slug }, link: { id: "lnk-1", specification: { id: "ls-1", slug: "connect" } }, ...extra },
+  notification: { id: "act-1", action: "service:action:execute", type: "custom", created_by: "u-1", requested_by: "u-1", specification: { id: "as-1", slug }, link: { id: "lnk-1", specification: { id: "ls-1", slug: "connect" } }, ...extra },
 });
 
-describe("routing: ephemeral executions", () => {
-  test("every service:action:execute is the ephemeral route's, whatever its slug: the answer is stdout, nothing else; bash and the durable route never run", async () => {
+describe("routing: sync executions", () => {
+  test("every service:action:execute is the sync route's, whatever its slug: the answer is stdout, nothing else; bash and the durable route never run", async () => {
     const { answer, spawned, handled, executed } = setup();
     for (const slug of [...SEVEN, "rotate-key", "create-s3-bucket"]) {
       const { success, output } = await answer(execution(slug));
       expect(success).toBe(true);
-      expect(output).toEqual({ success: true, data: { stdout: JSON.stringify({ ok: true, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }) } });
+      expect(output).toEqual({ success: true, data: { stdout: JSON.stringify({ sealed: { v: 1, epk: "e", iv: "i", ct: "c" } }) } });
     }
     expect(executed.map((payload) => (payload.specification as { slug: string }).slug)).toEqual([...SEVEN, "rotate-key", "create-s3-bucket"]);
     expect(handled).toEqual([]);
     expect(spawned).toEqual([]);
   });
 
-  test("a refused execution is a completed command too: the failure is the answer", async () => {
-    const { answer, spawned } = setup({ ephemeral: async () => ({ ok: false, code: "ACTION_NOT_IN_PROGRESS" }) });
+  test("a failed execution is a completed command too: its error object is the answer, not a failed delivery", async () => {
+    const failure = { error: { code: "NO_SUCH_KEY" }, sealed: { v: 1, epk: "e", iv: "i", ct: "c" } } as const;
+    const { answer, spawned } = setup({ sync: async () => failure });
     const { success, output } = await answer(execution("list-objects"));
     expect(success).toBe(true);
-    expect(JSON.parse(output.data.stdout)).toEqual({ ok: false, code: "ACTION_NOT_IN_PROGRESS" });
+    expect(output).toEqual({ success: true, data: { stdout: JSON.stringify(failure) } });
     expect(spawned).toEqual([]);
   });
 });
@@ -153,6 +154,6 @@ describe("describe", () => {
     expect(manifest).toMatchObject({ name: "aws-s3-bucket", slug: "aws-s3-bucket", version: "1.2.3", command_types: ["scope", "service", "action"], agent: { selector: { package: "aws-s3-bucket" }, sources: ["service", "telemetry"] } });
     // As the bridge's, it registers no channel of its own: the service's tofu module manages it.
     expect(manifest.components).toEqual([]);
-    expect(worker.routes.map((route) => route.name)).toEqual(["ephemeral-action", "browser-action", "execute"]);
+    expect(worker.routes.map((route) => route.name)).toEqual(["sync-action", "browser-action", "execute"]);
   });
 });

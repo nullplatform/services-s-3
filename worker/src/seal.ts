@@ -4,8 +4,8 @@
  * `service:action:read` on the link, and copied wherever actions are copied) is ciphertext.
  *
  * The explorer makes a fresh X25519 key pair and sends its public key as `reply_key` (base64url, no
- * padding): a durable read's among the action's parameters, an ephemeral read's with each execute
- * call (ephemeral.ts). Per result the worker:
+ * padding): a durable read's among the action's parameters, a sync read's in its execute
+ * call's `execution_input` (syncAction.ts). Per result the worker:
  *
  *   (sk_w, pk_w) = a fresh X25519 key pair
  *   shared       = X25519(sk_w, reply_key)                     an all-zero secret is refused

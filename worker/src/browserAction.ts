@@ -17,8 +17,8 @@
  *   b. an action id is taken in this process before the first await.
  *   c. verify, from service-api only: the action is `pending` (`pending_create` = an approval holds
  *      it) and of this link; its specification is the link specification's own action of one of the
- *      seven slugs, and not an ephemeral one (ACTION_IS_EPHEMERAL: those run only through
- *      ephemeral.ts); the link is active (or updating); the action has no results yet (it never ran:
+ *      seven slugs, and not a sync one (ACTION_IS_SYNC: those run only through
+ *      syncAction.ts); the link is active (or updating); the action has no results yet (it never ran:
  *      ACTION_ALREADY_RUN, left as it is); the parameters follow the action's rules (protocol.ts) and
  *      the reads carry a usable `reply_key`; the action names its creator. Anything else is left
  *      alone (`ignored`), except refusals any run would make the same way (BAD_REQUEST,
@@ -45,7 +45,7 @@
 import { randomUUID } from "node:crypto";
 import { type HandlerConfig, checkOpen, checkPermission, checkWrites, describe, resolveRole, runOnTarget, scrub } from "./handler";
 import { type ActionSpecification, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
-import { type Action, type Command, CommandError, DELETE_ACTIONS, SEALED_ACTIONS, isBrowserAction, isEphemeralSpecification, parseParameters } from "./protocol";
+import { type Action, type Command, CommandError, DELETE_ACTIONS, SEALED_ACTIONS, isBrowserAction, isSyncSpecification, parseParameters } from "./protocol";
 import { type AssumeRole, createAssumeRole } from "./role";
 import { type ObjectStore, StoreError } from "./s3";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
@@ -153,7 +153,7 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
 
   /**
    * The action as service-api has it: `pending`, of this link, of one of the S3 browser's action
-   * specifications of the link's own specification (not an ephemeral one), on a link that is open,
+   * specifications of the link's own specification (not a sync one), on a link that is open,
    * never run, with valid parameters (and a usable reply key for a read) and a creator.
    */
   async function verify(linkId: string, actionId: string): Promise<Verified> {
@@ -168,8 +168,8 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
     const specification = await actionSpecificationOf(platform, link.specification_id, action.specification_id);
     const slug = specification?.slug;
     if (!isBrowserAction(slug)) throw new CommandError(`action ${actionId} is not one of the link's S3 browser actions`, 403, "NOT_A_BROWSER_ACTION");
-    // An ephemeral action runs only through POST …/execute (ephemeral.ts): never from this delivery, and never PATCHed here.
-    if (isEphemeralSpecification(specification)) throw new CommandError(`action ${actionId} is an ephemeral action: it runs only through its execute call`, 409, "ACTION_IS_EPHEMERAL");
+    // A sync action runs only through POST …/execute (syncAction.ts): never from this delivery, and never PATCHed here.
+    if (isSyncSpecification(specification)) throw new CommandError(`action ${actionId} is a sync action: it runs only through its execute call`, 409, "ACTION_IS_SYNC");
     checkOpen(link, linkId);
     // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
     // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.

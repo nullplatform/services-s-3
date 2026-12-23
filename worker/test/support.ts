@@ -4,13 +4,11 @@
  * service-api merges them), an S3 store that records what it was asked, and a runner that creates
  * an action the way the explorer does and hands its notification to the worker.
  */
-import { createHash } from "node:crypto";
 import { type BrowserActionHandler, type BrowserOutcome, createBrowserActionHandler } from "../src/browserAction";
-import { parametersDigest } from "../src/digest";
-import { type EphemeralActionHandler, type EphemeralAnswer, EXECUTE_ACTION, createEphemeralActionHandler } from "../src/ephemeral";
+import { type SyncActionHandler, type SyncAnswer, EXECUTE_ACTION, createSyncActionHandler } from "../src/syncAction";
 import type { HandlerConfig } from "../src/handler";
 import { type ActionSpecification, DEFAULT_SPECIFICATIONS, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
-import { EPHEMERAL_ACTIONS, SEALED_ACTIONS, isBrowserAction } from "../src/protocol";
+import { SYNC_ACTIONS, SEALED_ACTIONS, isBrowserAction } from "../src/protocol";
 import { type AssumeRole, type AssumeRoleRequest, linkRoleArn, linkRoleName } from "../src/role";
 import type { ObjectStore, StaticCredentials, Target } from "../src/s3";
 import { type Sealed, type SealedPayload, createReplyKey, openSealed } from "../src/seal";
@@ -92,9 +90,9 @@ export interface FakeOptions {
   specifications?: (fresh: boolean) => ActionSpecification[];
 }
 
-/** The `connect` link specification's action specifications as this repository publishes them: the four reads ephemeral. */
-export const ephemeralSpecifications = (): ActionSpecification[] =>
-  Object.entries(SPEC_ID).map(([slug, id]) => ({ id, slug, annotations: EPHEMERAL_ACTIONS.has(slug as never) ? { execution: "ephemeral", timeout_ms: 20000 } : {} }));
+/** The `connect` link specification's action specifications as this repository publishes them: the four reads sync, their results not persisted. */
+export const syncSpecifications = (): ActionSpecification[] =>
+  Object.entries(SPEC_ID).map(([slug, id]) => ({ id, slug, annotations: SYNC_ACTIONS.has(slug as never) ? { execution: "sync", persist_result: false, timeout_ms: 20000 } : {} }));
 
 export function fakePlatform(links: Record<string, Link>, { grants = () => true, onUpdate, failing = [], rejectUpdate, specifications = () => Object.entries(SPEC_ID).map(([slug, id]) => ({ id, slug })) }: FakeOptions = {}) {
   /** Every read and write, in order: "link L", "service S", "action A", "specifications LS", "update A <status>". */
@@ -221,7 +219,7 @@ export interface SetupOptions extends FakeOptions {
   sts?: (request: AssumeRoleRequest) => Promise<StaticCredentials>;
   store?: ObjectStore;
   sealMaxBytes?: number;
-  /** The ephemeral handler's clock. */
+  /** The sync handler's clock. */
   now?: () => number;
 }
 
@@ -256,11 +254,10 @@ export function notificationOf(id: string, slug: string, linkId: string, paramet
 }
 
 /**
- * The synchronous delivery service-api makes when an ephemeral action is executed, as the SDK hands
- * it to a route (unwrapped): identifiers only, and the digest of the parameters it holds. The reply
- * key the execute call carried goes in `extra`.
+ * The synchronous delivery service-api makes when a sync action is executed, as the SDK hands it to
+ * a route (unwrapped): identifiers only.
  */
-export function executionOf(id: string, slug: string, linkId: string, parameters: Record<string, unknown>, extra: Record<string, unknown> = {}): Record<string, unknown> {
+export function executionOf(id: string, slug: string, linkId: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id,
     action: EXECUTE_ACTION,
@@ -268,7 +265,6 @@ export function executionOf(id: string, slug: string, linkId: string, parameters
     entity_nrn: APP_NRN,
     created_by: "u-1",
     requested_by: "u-1",
-    parameters_digest: parametersDigest(parameters),
     specification: { id: SPEC_ID[slug] ?? "as-unknown", slug },
     link: { id: linkId, entity_nrn: APP_NRN, specification: { id: LINK_SPEC, slug: "connect" } },
     service: { id: "svc-bucket", specification: { id: "spec-s3", slug: "aws-s3-bucket" } },
@@ -279,7 +275,7 @@ export function executionOf(id: string, slug: string, linkId: string, parameters
 /** One execution: what the worker answered, and what the requester reads from it. */
 export interface Executed {
   id: string;
-  answer: EphemeralAnswer;
+  answer: SyncAnswer;
   /** The sealed answer opened with the explorer's key, when there is one. */
   opened?: SealedPayload;
   data?: Record<string, unknown>;
@@ -292,12 +288,9 @@ export interface ExecuteOptions {
   action?: Partial<LinkAction>;
   /** Fields of the delivery that differ from service-api's. */
   notification?: Record<string, unknown>;
-  /** The key pair the explorer makes for this execute call (CLIENT by default): its reply key is sent, its private key opens the answer. */
+  /** The key pair the explorer makes for this execute call (CLIENT by default): its reply key is stored on the action, its private key opens the answer. */
   keyPair?: { privateKey: Uint8Array; replyKey: string };
 }
-
-/** The fingerprint service-api stores on the action at execute: sha256 hex of the reply key's UTF-8 text, as received. */
-export const fingerprintOf = (replyKey: string): string => createHash("sha256").update(replyKey, "utf8").digest("hex");
 
 /** What a stored action says, read as the explorer reads it. */
 export function readAction(id: string, action: LinkAction, outcome: BrowserOutcome): Ran {
@@ -316,7 +309,7 @@ export function readAction(id: string, action: LinkAction, outcome: BrowserOutco
 }
 
 /** An answer as the explorer reads it: the sealed part opened with its key. */
-export function openAnswer(id: string, answer: EphemeralAnswer, privateKey: Uint8Array = CLIENT.privateKey): Executed {
+export function openAnswer(id: string, answer: SyncAnswer, privateKey: Uint8Array = CLIENT.privateKey): Executed {
   const executed: Executed = { id, answer };
   if (answer.sealed) {
     executed.opened = openSealed(answer.sealed, privateKey, id);
@@ -336,7 +329,7 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
   const assumeRole: AssumeRole = async (request) => (assumed.push(request), sts(request));
   const config: HandlerConfig = { specifications: [...DEFAULT_SPECIFICATIONS], allowWrites, uploadMaxBytes, linkRole, warn: (text) => void warnings.push(text) };
   const handler: BrowserActionHandler = createBrowserActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), claimSettleMs: 0, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
-  const ephemeral: EphemeralActionHandler = createEphemeralActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), now, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
+  const sync: SyncActionHandler = createSyncActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), now, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
 
   /** Stores a `pending` action as the explorer creates it (a fresh reply key for a read) and returns its id. */
   function create(slug: string, parameters: Record<string, unknown> = {}, { linkId = "lnk-1", action = {}, replyKey = true }: RunOptions = {}): string {
@@ -355,22 +348,21 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
   }
 
   /**
-   * Stores an ephemeral action as service-api leaves it on `POST …/execute {reply_key}`: created by
-   * `u-1` with its parameters alone, moved to `in_progress` just now with the fingerprint of the
-   * execute call's reply key in its results. Returns its id and the delivery service-api sends for
-   * it, which carries that reply key.
+   * Stores a sync action as service-api leaves it on `POST …/execute`: created by `u-1` with its
+   * parameters alone, moved to `in_progress` just now with the call's `execution_input` in its
+   * results. Returns its id and the delivery service-api sends for it.
    */
   function startExecution(slug: string, parameters: Record<string, unknown> = {}, { linkId = "lnk-1", action = {}, notification = {}, keyPair = CLIENT }: ExecuteOptions = {}) {
     const id = action.id ?? nextActionId();
-    fake.actions.set(id, { id, link_id: linkId, status: "in_progress", specification_id: SPEC_ID[slug] ?? "as-unknown", parameters, results: { reply_key_sha256: fingerprintOf(keyPair.replyKey) }, created_by: "u-1", updated_at: new Date(now()).toISOString(), ...action });
-    return { id, payload: executionOf(id, slug, linkId, parameters, { reply_key: keyPair.replyKey, ...notification }) };
+    fake.actions.set(id, { id, link_id: linkId, status: "in_progress", specification_id: SPEC_ID[slug] ?? "as-unknown", parameters, results: { execution_input: { reply_key: keyPair.replyKey } }, created_by: "u-1", updated_at: new Date(now()).toISOString(), ...action });
+    return { id, payload: executionOf(id, slug, linkId, notification) };
   }
 
   /** Starts an execution, delivers it to the worker, and opens what it answered with the execute call's private key. */
   async function execute(slug: string, parameters: Record<string, unknown> = {}, options: ExecuteOptions = {}): Promise<Executed> {
     const { id, payload } = startExecution(slug, parameters, options);
-    return openAnswer(id, await ephemeral(payload), (options.keyPair ?? CLIENT).privateKey);
+    return openAnswer(id, await sync(payload), (options.keyPair ?? CLIENT).privateKey);
   }
 
-  return { ...fake, handler, ephemeral, run, create, execute, startExecution, calls: recording.calls, assumed, warnings, logs };
+  return { ...fake, handler, sync, run, create, execute, startExecution, calls: recording.calls, assumed, warnings, logs };
 }

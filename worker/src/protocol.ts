@@ -22,20 +22,22 @@ export type Action = (typeof BROWSER_ACTIONS)[number];
 export const SEALED_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"]);
 
 /**
- * The reads that run as ephemeral link actions (ephemeral.ts): their specifications declare
- * `"annotations": { "execution": "ephemeral", "timeout_ms": … }`. Each action runs once, through
- * `POST /link/{id}/action/{id}/execute`, and its sealed answer goes back in that same call; the answer
- * is never stored on the action. Their `reply_key` is not a parameter: the execute call carries it,
- * and service-api binds it to the action (ephemeral.ts). `presign-upload` signs a write
- * (`service:link:write`) and stays durable, like the deletes.
+ * The reads that run as sync link actions (syncAction.ts): their specifications declare
+ * `"annotations": { "execution": "sync", "persist_result": false, "timeout_ms": … }`. Each action runs
+ * once, through `POST /link/{id}/action/{id}/execute`, and its sealed answer goes back in that same
+ * call; the answer is never stored on the action. Their `reply_key` is not a parameter: it comes in
+ * the execute call's `execution_input`, which service-api keeps on the action while it runs.
+ * `presign-upload` signs a write (`service:link:write`) and stays async, like the deletes.
  */
-export const EPHEMERAL_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download"]);
+export const SYNC_ACTIONS: ReadonlySet<Action> = new Set<Action>(["list-objects", "search-objects", "head-object", "presign-download"]);
 
-/** Whether an action specification declares the ephemeral execution, in its `annotations`. */
-export function isEphemeralSpecification(specification: { annotations?: unknown } | undefined): boolean {
-  const annotations = specification?.annotations;
-  return Boolean(annotations) && typeof annotations === "object" && !Array.isArray(annotations) && (annotations as Record<string, unknown>).execution === "ephemeral";
-}
+type Annotated = { annotations?: Record<string, unknown> | null } | undefined;
+
+/** Whether an action specification declares the sync execution, in its `annotations`: the durable route runs none of these. */
+export const isSyncSpecification = (specification: Annotated): boolean => specification?.annotations?.execution === "sync";
+
+/** Whether it is one syncAction.ts runs: sync, and its result explicitly not persisted. */
+export const isSyncReadSpecification = (specification: Annotated): boolean => isSyncSpecification(specification) && specification?.annotations?.persist_result === false;
 
 /** The deletes: results in clear, and a claim that settles before it runs (a duplicate delete is not harmless). */
 export const DELETE_ACTIONS: ReadonlySet<Action> = new Set<Action>(["delete-object", "delete-folder"]);
@@ -62,7 +64,7 @@ export interface Command {
   size?: number;
   /** presign-upload only: the content type S3 stores for the object. */
   content_type?: string;
-  /** A durable read only: the X25519 public key the result is sealed to (seal.ts). An ephemeral read's comes with its execute call. */
+  /** A durable read only: the X25519 public key the result is sealed to (seal.ts). A sync read's comes with its execute call. */
   reply_key?: string;
 }
 
@@ -82,7 +84,7 @@ const KEY_MAX = 1024;
 
 /**
  * Parameters each action accepts as a durable action; anything else is refused, as the schemas do
- * (additionalProperties: false). An ephemeral read accepts the same without `reply_key` (fieldsOf).
+ * (additionalProperties: false). A sync read accepts the same without `reply_key` (fieldsOf).
  */
 export const ACTION_FIELDS: Record<Action, string[]> = {
   "list-objects": ["prefix", "token", "limit", "reply_key"],
@@ -100,14 +102,14 @@ export const REPLY_KEY = /^[A-Za-z0-9_-]{43}$/;
 
 const bytes = (value: string) => Buffer.byteLength(value, "utf8");
 
-/** How an action's parameters are read: as a durable action's, or as an ephemeral read's (no `reply_key`). */
+/** How an action's parameters are read: as a durable action's, or as a sync read's (no `reply_key`). */
 export interface ParseOptions {
-  ephemeral?: boolean;
+  sync?: boolean;
 }
 
-/** The parameters an action accepts: an ephemeral read's reply key comes with its execute call, never among them. */
-export function fieldsOf(action: Action, { ephemeral = false }: ParseOptions = {}): string[] {
-  return ephemeral ? ACTION_FIELDS[action].filter((field) => field !== "reply_key") : ACTION_FIELDS[action];
+/** The parameters an action accepts: a sync read's reply key comes with its execute call, never among them. */
+export function fieldsOf(action: Action, { sync = false }: ParseOptions = {}): string[] {
+  return sync ? ACTION_FIELDS[action].filter((field) => field !== "reply_key") : ACTION_FIELDS[action];
 }
 
 export function isBrowserAction(slug: unknown): slug is Action {
@@ -118,7 +120,7 @@ export function isBrowserAction(slug: unknown): slug is Action {
  * An action's parameters as the action specifications define them: only the declared fields,
  * with the rules the schemas cannot say (a key is not a folder, fits S3's limit in bytes, …).
  * Used on the action as service-api returns it, never on the notification. A durable read needs its
- * `reply_key` among them; an ephemeral one (`ephemeral: true`) takes none.
+ * `reply_key` among them; a sync one (`sync: true`) takes none.
  */
 export function parseParameters(action: Action, raw: unknown, options: ParseOptions = {}): Command {
   const input = raw === undefined || raw === null ? {} : raw;
@@ -166,7 +168,7 @@ export function parseParameters(action: Action, raw: unknown, options: ParseOpti
     if (!(DISPOSITIONS as readonly unknown[]).includes(disposition)) throw new CommandError(`disposition must be one of ${DISPOSITIONS.join(", ")}`, 400);
     command.disposition = disposition as Disposition;
   }
-  if (SEALED_ACTIONS.has(action) && !options.ephemeral) {
+  if (SEALED_ACTIONS.has(action) && !options.sync) {
     if (typeof body.reply_key !== "string" || !REPLY_KEY.test(body.reply_key)) throw new CommandError("reply_key is required (the X25519 public key the result is sealed to, 43 base64url characters)", 400);
     command.reply_key = body.reply_key;
   }

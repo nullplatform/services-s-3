@@ -65,12 +65,12 @@ describe("parameters (protocol.ts)", () => {
     expect(() => parseParameters("delete-object", { key: "a.txt", reply_key: CLIENT.replyKey })).toThrow(/unexpected parameter/);
   });
 
-  test("an ephemeral read takes no reply key among its parameters: its execute call carries it", () => {
+  test("a sync read takes no reply key among its parameters: its execute call carries it", () => {
     for (const slug of ["list-objects", "search-objects", "head-object", "presign-download"] as const) {
       const fields = { "list-objects": {}, "search-objects": { query: "a" }, "head-object": { key: "a.txt" }, "presign-download": { key: "a.txt" } }[slug];
-      expect(parseParameters(slug, fields, { ephemeral: true })).toMatchObject({ action: slug });
-      expect(parseParameters(slug, fields, { ephemeral: true }).reply_key).toBeUndefined();
-      expect(() => parseParameters(slug, { ...fields, reply_key: CLIENT.replyKey }, { ephemeral: true })).toThrow(/unexpected parameter/);
+      expect(parseParameters(slug, fields, { sync: true })).toMatchObject({ action: slug });
+      expect(parseParameters(slug, fields, { sync: true }).reply_key).toBeUndefined();
+      expect(() => parseParameters(slug, { ...fields, reply_key: CLIENT.replyKey }, { sync: true })).toThrow(/unexpected parameter/);
     }
   });
 

@@ -7,7 +7,7 @@
 import { main } from "@nullplatform/plugin";
 import { bridgeConfigOf, type Mirror } from "./bridge";
 import { createBrowserActionHandler } from "./browserAction";
-import { createEphemeralActionHandler } from "./ephemeral";
+import { createSyncActionHandler } from "./syncAction";
 import { DEFAULT_SPECIFICATIONS, createPlatform } from "./platform";
 import { createWorker } from "./plugin";
 import { createS3 } from "./s3";
@@ -43,7 +43,7 @@ try {
   process.exit(1);
 }
 
-// One platform client, store and configuration for the durable and the ephemeral actions: they share the token and the caches.
+// One platform client, store and configuration for the durable and the sync actions: they share the token and the caches.
 const browser = {
   platform: createPlatform({ apiUrl: env.NP_API_URL, apiKey: env.NP_API_KEY }),
   store: createS3({ downloadTtlSeconds: settings.downloadTtlSeconds, viewTtlSeconds: settings.viewTtlSeconds, uploadTtlSeconds: settings.uploadTtlSeconds, searchBudgetMs: settings.searchBudgetMs }),
@@ -61,7 +61,7 @@ const worker = createWorker({
   sources: list(env.NP_AGENT_SOURCES, "service,telemetry"),
   commandTypes: list(env.NP_COMMAND_TYPES, "scope,service,action"),
   browser: createBrowserActionHandler(browser),
-  ephemeral: createEphemeralActionHandler(browser),
+  sync: createSyncActionHandler(browser),
   bridge: { ...bridgeConfigOf(startEnv), ...(serving ? {} : { mirror: stderrOnly }) },
 });
 

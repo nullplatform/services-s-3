@@ -79,6 +79,16 @@ describe("over the agent's gRPC protocol", () => {
     expect(ran()).toBe(before);
   });
 
+  test("a failed sync execution is a successful delivery: its error object is on stdout, never the plugin's own failure", async () => {
+    const before = ran();
+    const response = await plugin.execute({ notification: { id: "act-1", action: "service:action:execute", requested_by: "u-1", specification: { id: "as-1", slug: "list-objects" }, link: { id: "lnk-1" } } });
+    expect(response.result).toMatchObject({ success: true, exitCode: 0, error: "", errorCode: "" });
+    expect(response.result?.data).toEqual({ stdout: JSON.stringify({ error: { code: "LINK_ROLE_NOT_CONFIGURED" } }) });
+    // Nothing streamed: the agent takes the answer from `data.stdout` only then.
+    expect(response.events.some((event) => event.output)).toBe(false);
+    expect(ran()).toBe(before);
+  });
+
   test("a bare list-objects command and catalog actions go to bash, never to S3", async () => {
     const before = ran();
     for (const document of [
