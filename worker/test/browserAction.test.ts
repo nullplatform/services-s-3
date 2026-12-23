@@ -3,11 +3,11 @@ import { DeleteObjectsCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { type Logger, handle, noopTracing, recordingPlatform } from "@nullplatform/plugin";
 import { type EntrypointRun, bridgeConfigOf } from "../src/bridge";
 import { isBrowserActionPayload } from "../src/browserAction";
-import { BROWSER_ACTIONS } from "../src/protocol";
+import { BROWSER_ACTIONS, SYNC_ACTIONS } from "../src/protocol";
 import { createWorker } from "../src/plugin";
 import { createS3, type ObjectStore, type Target } from "../src/s3";
 import { createReplyKey } from "../src/seal";
-import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, notificationOf, recordingStore, roleLink, setup } from "./support";
+import { APP_NRN, CLIENT, KEY_ID, ROLE_LINK_ID, SECRET, SESSION, SPEC_ID, baseLink, syncSpecifications, notificationOf, recordingStore, roleLink, setup } from "./support";
 
 // The link-action lifecycle of the S3 browser (browserAction.ts): which deliveries it leaves alone,
 // how it claims, what it reports and what stays in clear on the action.
@@ -670,13 +670,16 @@ describe("no key or session leaves the worker", () => {
 describe("routing: bash never sees the seven", () => {
   test("the seven slugs are the browser route's, configured or not; bash never runs for them", async () => {
     for (const linkRole of [{ accountId: "123456789012" }, {}]) {
-      const env = setup(undefined, { linkRole, allowWrites: true });
+      // Durable specifications for the seven first, then this repository's: the four reads sync.
+      let sync = false;
+      const env = setup(undefined, { linkRole, allowWrites: true, specifications: () => syncSpecifications().map((specification) => (sync ? specification : { ...specification, annotations: {} })) });
       const spawned: string[][] = [];
       const worker = createWorker({
         package: { name: "aws-s3-bucket", version: "1.2.3" },
         sources: ["service"],
         commandTypes: ["action"],
         browser: env.handler,
+        sync: env.sync,
         bridge: { ...bridgeConfigOf({ NP_SCOPE_ENTRYPOINT: "/app/entrypoint" }), spawn: async (argv): Promise<EntrypointRun> => (spawned.push(argv), { exitCode: 0, stdout: "", stderr: "" }), mirror: { stdout: () => {}, stderr: () => {} } },
       });
       const log: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
@@ -688,6 +691,16 @@ describe("routing: bash never sees the seven", () => {
         expect(JSON.parse(JSON.parse(output).data.stdout)).toMatchObject({ action_id: id, status: linkRole.accountId ? "success" : "ignored" });
         // Even without an id or a link, the slug alone keeps it away from bash.
         await handle(worker, JSON.stringify({ notification: { specification: { slug } } }), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
+      }
+      // A sync execution of any slug, the deletes and unknown ones included, is the sync route's.
+      sync = true;
+      for (const slug of [...BROWSER_ACTIONS, "rotate-key", "anything"]) {
+        const { payload } = env.startExecution(slug, PARAMETERS[slug] ?? {});
+        const { success, output } = await handle(worker, JSON.stringify({ notification: payload }), { log, fetch: recordingPlatform().fetch, tracing: noopTracing });
+        expect(success).toBe(true);
+        // The sync route's answer: a read runs (on a configured worker), anything else is refused.
+        const answer = JSON.parse(JSON.parse(output).data.stdout);
+        expect([slug, !answer.error]).toEqual([slug, Boolean(linkRole.accountId) && SYNC_ACTIONS.has(slug as never)]);
       }
       expect(spawned).toEqual([]);
     }

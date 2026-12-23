@@ -53,7 +53,7 @@ describe("parameters (protocol.ts)", () => {
     for (const bad of ["download", "Inline", "", null, 7, true]) expect(() => read("presign-download", { key: "a.txt", disposition: bad })).toThrow(/disposition/);
   });
 
-  test("every read needs a reply key of 43 base64url characters; delete-object takes none", () => {
+  test("every durable read needs a reply key of 43 base64url characters; delete-object takes none", () => {
     for (const slug of ["list-objects", "search-objects", "head-object", "presign-download", "presign-upload"] as const) {
       const fields = { "list-objects": {}, "search-objects": { query: "a" }, "head-object": { key: "a.txt" }, "presign-download": { key: "a.txt" }, "presign-upload": { key: "a.txt", size: 1 } }[slug];
       expect(() => parseParameters(slug, fields)).toThrow(/reply_key is required/);
@@ -63,6 +63,15 @@ describe("parameters (protocol.ts)", () => {
     expect(parseParameters("delete-object", { key: "a.txt" })).toMatchObject({ action: "delete-object", key: "a.txt" });
     expect(parseParameters("delete-object", { key: "a.txt" }).reply_key).toBeUndefined();
     expect(() => parseParameters("delete-object", { key: "a.txt", reply_key: CLIENT.replyKey })).toThrow(/unexpected parameter/);
+  });
+
+  test("a sync read takes no reply key among its parameters: its execute call carries it", () => {
+    for (const slug of ["list-objects", "search-objects", "head-object", "presign-download"] as const) {
+      const fields = { "list-objects": {}, "search-objects": { query: "a" }, "head-object": { key: "a.txt" }, "presign-download": { key: "a.txt" } }[slug];
+      expect(parseParameters(slug, fields, { sync: true })).toMatchObject({ action: slug });
+      expect(parseParameters(slug, fields, { sync: true }).reply_key).toBeUndefined();
+      expect(() => parseParameters(slug, { ...fields, reply_key: CLIENT.replyKey }, { sync: true })).toThrow(/unexpected parameter/);
+    }
   });
 
   test("delete-folder takes one folder: a relative prefix ending in /, of at most 1024 bytes, and no reply key", () => {
@@ -510,6 +519,16 @@ describe("platform: service-api", () => {
       { method: "PATCH", url: "https://api.test/link/lnk-1/action/act-1", body: { status: "in_progress", results: { claim: "c" } } },
     ]);
     await expect(client.getLinkAction("lnk-1", "missing")).rejects.toMatchObject({ status: 404 });
+  });
+
+  test("claims a sync action with its status alone, and returns the action service-api answers; a refusal keeps its status", async () => {
+    const claimed = { id: "act-1", status: "in_progress", parameters: { prefix: "docs/" }, results: { execution_input: { reply_key: CLIENT.replyKey } } };
+    const { seen, client } = recording((url) => new Response(url.includes("taken") ? "{}" : url.includes("unreadable") ? "" : JSON.stringify(claimed), { status: url.includes("taken") ? 409 : 200 }));
+    expect(await client.claimSyncAction("lnk-1", "act-1")).toEqual(claimed as never);
+    expect(seen).toEqual([{ method: "PATCH", url: "https://api.test/link/lnk-1/action/act-1", body: { status: "in_progress" } }]);
+    // An answer that cannot be read is a failure: the caller reads the action to know whether it was claimed.
+    await expect(client.claimSyncAction("lnk-1", "unreadable")).rejects.toThrow();
+    await expect(client.claimSyncAction("lnk-1", "taken")).rejects.toMatchObject({ status: 409 });
   });
 
   test("a refused PATCH does not quote service-api's answer, which can echo the results", async () => {

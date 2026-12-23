@@ -1,13 +1,14 @@
 /**
  * What the S3 browser's tests share: service-api as the worker sees it (links, their services, the
  * link specification's action specifications and the link actions themselves, PATCHes merged as
- * service-api merges them), an S3 store that records what it was asked, and a runner that creates
+ * service-api merges them, a sync action's held to the moves service-api accepts), an S3 store that records what it was asked, and a runner that creates
  * an action the way the explorer does and hands its notification to the worker.
  */
 import { type BrowserActionHandler, type BrowserOutcome, createBrowserActionHandler } from "../src/browserAction";
+import { type SyncActionHandler, type SyncAnswer, EXECUTE_ACTION, createSyncActionHandler } from "../src/syncAction";
 import type { HandlerConfig } from "../src/handler";
-import { DEFAULT_SPECIFICATIONS, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
-import { SEALED_ACTIONS, isBrowserAction } from "../src/protocol";
+import { type ActionSpecification, DEFAULT_SPECIFICATIONS, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "../src/platform";
+import { SYNC_ACTIONS, SEALED_ACTIONS, isBrowserAction } from "../src/protocol";
 import { type AssumeRole, type AssumeRoleRequest, linkRoleArn, linkRoleName } from "../src/role";
 import type { ObjectStore, StaticCredentials, Target } from "../src/s3";
 import { type Sealed, type SealedPayload, createReplyKey, openSealed } from "../src/seal";
@@ -35,7 +36,7 @@ export const SPEC_ID: Record<string, string> = {
   "rotate-key": "as-rotate",
 };
 
-/** The explorer's key pair: the reply key every read action carries, and the private key that opens it. */
+/** The explorer's key pair: the reply key a durable read carries, or an execute call sends, and the private key that opens it. */
 export const CLIENT = createReplyKey(Buffer.alloc(32, 0x11));
 
 const BUCKET_SERVICE = { id: "svc-bucket", status: "active", specification_id: "spec-s3", attributes: { bucket_name: "link-bucket", bucket_region: "sa-east-1" } };
@@ -83,13 +84,19 @@ export interface FakeOptions {
   onUpdate?: (action: LinkAction, report: LinkActionReport) => void;
   /** A read that fails: `action`, `link`, `specifications`, `service` or `update`. */
   failing?: string[];
+  /** service-api's clock, which decides whether a sync execution's reservation is live. */
+  now?: () => number;
   /** A PATCH service-api refuses (HTTP 400), by what it reports. */
   rejectUpdate?: (report: LinkActionReport) => boolean;
-  /** The action specifications of the `connect` link specification, cached or fresh (all of SPEC_ID by default). */
-  specifications?: (fresh: boolean) => Array<{ id: string; slug: string }>;
+  /** The action specifications of the `connect` link specification, cached or fresh (all of SPEC_ID, durable, by default). */
+  specifications?: (fresh: boolean) => ActionSpecification[];
 }
 
-export function fakePlatform(links: Record<string, Link>, { grants = () => true, onUpdate, failing = [], rejectUpdate, specifications = () => Object.entries(SPEC_ID).map(([slug, id]) => ({ id, slug })) }: FakeOptions = {}) {
+/** The `connect` link specification's action specifications as this repository publishes them: the four reads sync, their results not persisted. */
+export const syncSpecifications = (): ActionSpecification[] =>
+  Object.entries(SPEC_ID).map(([slug, id]) => ({ id, slug, annotations: SYNC_ACTIONS.has(slug as never) ? { execution: "sync", persist_result: false, timeout_ms: 20000 } : {} }));
+
+export function fakePlatform(links: Record<string, Link>, { grants = () => true, onUpdate, failing = [], now = Date.now, rejectUpdate, specifications = () => Object.entries(SPEC_ID).map(([slug, id]) => ({ id, slug })) }: FakeOptions = {}) {
   /** Every read and write, in order: "link L", "service S", "action A", "specifications LS", "update A <status>". */
   const seen: string[] = [];
   /** The permission checks: "<user> <action> <nrn>". */
@@ -99,6 +106,34 @@ export function fakePlatform(links: Record<string, Link>, { grants = () => true,
   const fail = (what: string, path: string) => {
     if (failing.includes(what)) throw new PlatformError(`${path} answered HTTP 503`);
   };
+  const isSync = (action: LinkAction) => specifications(true).find((specification) => specification.id === action.specification_id)?.annotations?.execution === "sync";
+  /**
+   * A sync action's PATCH: `{ status: "in_progress" }` from `pending` while its reservation is live, then
+   * `success` or `failed` from `in_progress`, whose results, the error code or nothing, replace what it held.
+   */
+  function moveSync(action: LinkAction, { status, results, ...rest }: LinkActionReport): LinkAction {
+    const refuse = (http: number) => new PlatformError(`PATCH /link/${action.link_id}/action/${action.id} answered HTTP ${http}`, http === 409 ? 409 : 502);
+    const claim = status === "in_progress";
+    const code = isPlain(results?.error) ? results.error.code : undefined;
+    if (Object.keys(rest).length || (results !== undefined && (claim || JSON.stringify(results) !== JSON.stringify({ error: { code } })))) throw refuse(400);
+    if (action.status !== (claim ? "pending" : "in_progress")) throw refuse(409);
+    if (claim && !(Date.parse(String(action.results?.execution_expires_at)) > now())) throw refuse(409);
+    return { ...action, status, results: claim ? action.results : (results ?? {}) };
+  }
+  /** A PATCH, checked and stored; the action as service-api answers it. */
+  function patch(linkId: string, actionId: string, report: LinkActionReport): LinkAction {
+    seen.push(`update ${actionId} ${report.status ?? ""}`);
+    fail("update", `/link/${linkId}/action/${actionId}`);
+    if (rejectUpdate?.(report)) throw new PlatformError(`PATCH /link/${linkId}/action/${actionId} answered HTTP 400`);
+    const found = actions.get(actionId);
+    if (found && isSync(found)) actions.set(actionId, moveSync(found, report));
+    updates.push({ linkId, actionId, report: structuredClone(report) });
+    if (!found) throw new PlatformError(`/link/${linkId}/action/${actionId} not found`, 404, "NOT_FOUND");
+    if (!isSync(found)) actions.set(actionId, { ...found, ...(report.status ? { status: report.status } : {}), results: merge(found.results ?? {}, report.results ?? {}) });
+    const next = actions.get(actionId)!;
+    onUpdate?.(next, report);
+    return structuredClone(next);
+  }
   const platform: Platform = {
     async isActionGranted(userId, action, nrn) {
       asked.push(`${userId} ${action} ${nrn}`);
@@ -134,15 +169,10 @@ export function fakePlatform(links: Record<string, Link>, { grants = () => true,
       return id === LINK_SPEC ? specifications(Boolean(options?.fresh)) : [];
     },
     async updateLinkAction(linkId, actionId, report) {
-      seen.push(`update ${actionId} ${report.status ?? ""}`);
-      fail("update", `/link/${linkId}/action/${actionId}`);
-      if (rejectUpdate?.(report)) throw new PlatformError(`PATCH /link/${linkId}/action/${actionId} answered HTTP 400`);
-      updates.push({ linkId, actionId, report: structuredClone(report) });
-      const found = actions.get(actionId);
-      if (!found) throw new PlatformError(`/link/${linkId}/action/${actionId} not found`, 404, "NOT_FOUND");
-      const next: LinkAction = { ...found, ...(report.status ? { status: report.status } : {}), results: merge(found.results ?? {}, report.results ?? {}) };
-      actions.set(actionId, next);
-      onUpdate?.(next, report);
+      patch(linkId, actionId, report);
+    },
+    async claimSyncAction(linkId, actionId) {
+      return patch(linkId, actionId, { status: "in_progress" });
     },
   };
   return { platform, seen, asked, updates, actions };
@@ -214,6 +244,10 @@ export interface SetupOptions extends FakeOptions {
   sts?: (request: AssumeRoleRequest) => Promise<StaticCredentials>;
   store?: ObjectStore;
   sealMaxBytes?: number;
+  /** Where the sync handler's calls to service-api go instead of the fake, by name. */
+  platform?: (fake: Platform) => Partial<Platform>;
+  /** How long the sync handler waits for one try of a claim, its read or a close. */
+  callTimeoutMs?: number;
 }
 
 export interface RunOptions {
@@ -246,6 +280,45 @@ export function notificationOf(id: string, slug: string, linkId: string, paramet
   };
 }
 
+/**
+ * The synchronous delivery service-api makes when a sync action is executed, as the SDK hands it to
+ * a route (unwrapped): identifiers, and in `extra` the `execution_expires_at` of its reservation.
+ */
+export function executionOf(id: string, slug: string, linkId: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id,
+    action: EXECUTE_ACTION,
+    type: "custom",
+    entity_nrn: APP_NRN,
+    created_by: "u-1",
+    requested_by: "u-1",
+    specification: { id: SPEC_ID[slug] ?? "as-unknown", slug },
+    link: { id: linkId, entity_nrn: APP_NRN, specification: { id: LINK_SPEC, slug: "connect" } },
+    service: { id: "svc-bucket", specification: { id: "spec-s3", slug: "aws-s3-bucket" } },
+    ...extra,
+  };
+}
+
+/** One execution: what the worker answered, and what the requester reads from it. */
+export interface Executed {
+  id: string;
+  answer: SyncAnswer;
+  /** The sealed answer opened with the explorer's key, when there is one. */
+  opened?: SealedPayload;
+  data?: Record<string, unknown>;
+  error?: { status: number; code: string; message: string };
+}
+
+export interface ExecuteOptions {
+  linkId?: string;
+  /** Fields of the stored action that differ from a `pending` one by `u-1` whose run service-api reserved just now. */
+  action?: Partial<LinkAction>;
+  /** Fields of the delivery that differ from service-api's. */
+  notification?: Record<string, unknown>;
+  /** The key pair the explorer makes for this execute call (CLIENT by default): its reply key is stored on the action, its private key opens the answer. */
+  keyPair?: { privateKey: Uint8Array; replyKey: string };
+}
+
 /** What a stored action says, read as the explorer reads it. */
 export function readAction(id: string, action: LinkAction, outcome: BrowserOutcome): Ran {
   const results = action.results ?? {};
@@ -262,8 +335,22 @@ export function readAction(id: string, action: LinkAction, outcome: BrowserOutco
   return ran;
 }
 
-export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { allowWrites = false, existing, undeletable, uploadMaxBytes, linkRole = { accountId: ROLE_ACCOUNT }, sts = async () => SESSION, store: given, sealMaxBytes, ...fakeOptions }: SetupOptions = {}) {
-  const fake = fakePlatform(links, fakeOptions);
+/** An answer as the explorer reads it: the sealed part opened with its key. */
+export function openAnswer(id: string, answer: SyncAnswer, privateKey: Uint8Array = CLIENT.privateKey): Executed {
+  const executed: Executed = { id, answer };
+  if (answer.sealed) {
+    executed.opened = openSealed(answer.sealed, privateKey, id);
+    if (executed.opened.ok) executed.data = executed.opened.data as Record<string, unknown>;
+    else executed.error = executed.opened.error;
+  }
+  return executed;
+}
+
+export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { allowWrites = false, existing, undeletable, uploadMaxBytes, linkRole = { accountId: ROLE_ACCOUNT }, sts = async () => SESSION, store: given, sealMaxBytes, callTimeoutMs, platform = () => ({}), now = Date.now, ...fakeOptions }: SetupOptions = {}) {
+  /** The pauses of the sync handler: they move the clock, the worker's and service-api's, instead of waiting. */
+  const slept: number[] = [];
+  const clock = () => now() + slept.reduce((sum, ms) => sum + ms, 0);
+  const fake = fakePlatform(links, { ...fakeOptions, now: clock });
   const recording = recordingStore(existing, undeletable);
   const store = given ?? recording.store;
   const assumed: AssumeRoleRequest[] = [];
@@ -272,6 +359,7 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
   const assumeRole: AssumeRole = async (request) => (assumed.push(request), sts(request));
   const config: HandlerConfig = { specifications: [...DEFAULT_SPECIFICATIONS], allowWrites, uploadMaxBytes, linkRole, warn: (text) => void warnings.push(text) };
   const handler: BrowserActionHandler = createBrowserActionHandler({ platform: fake.platform, store, config, assumeRole, log: (text) => void logs.push(text), claimSettleMs: 0, ...(sealMaxBytes ? { sealMaxBytes } : {}) });
+  const sync: SyncActionHandler = createSyncActionHandler({ platform: { ...fake.platform, ...platform(fake.platform) }, store, config, assumeRole, log: (text) => void logs.push(text), now: clock, sleep: async (ms) => void slept.push(ms), ...(callTimeoutMs ? { callTimeoutMs } : {}), ...(sealMaxBytes ? { sealMaxBytes } : {}) });
 
   /** Stores a `pending` action as the explorer creates it (a fresh reply key for a read) and returns its id. */
   function create(slug: string, parameters: Record<string, unknown> = {}, { linkId = "lnk-1", action = {}, replyKey = true }: RunOptions = {}): string {
@@ -289,5 +377,23 @@ export function setup(links: Record<string, Link> = { "lnk-1": baseLink() }, { a
     return readAction(id, fake.actions.get(id)!, outcome);
   }
 
-  return { ...fake, handler, run, create, calls: recording.calls, assumed, warnings, logs };
+  /**
+   * Stores a sync action as service-api leaves it on `POST …/execute`: created by `u-1` with its
+   * parameters alone, still `pending`, its run reserved for the next 20 s with the call's
+   * `execution_input` in its results. Returns its id and the delivery service-api sends for it.
+   */
+  function startExecution(slug: string, parameters: Record<string, unknown> = {}, { linkId = "lnk-1", action = {}, notification = {}, keyPair = CLIENT }: ExecuteOptions = {}) {
+    const id = action.id ?? nextActionId();
+    const stored: LinkAction = { id, link_id: linkId, status: "pending", specification_id: SPEC_ID[slug] ?? "as-unknown", parameters, results: { execution_input: { reply_key: keyPair.replyKey }, execution_expires_at: new Date(clock() + 20_000).toISOString() }, created_by: "u-1", ...action };
+    fake.actions.set(id, stored);
+    return { id, payload: executionOf(id, slug, linkId, { execution_expires_at: stored.results?.execution_expires_at, ...notification }) };
+  }
+
+  /** Starts an execution, delivers it to the worker, and opens what it answered with the execute call's private key. */
+  async function execute(slug: string, parameters: Record<string, unknown> = {}, options: ExecuteOptions = {}): Promise<Executed> {
+    const { id, payload } = startExecution(slug, parameters, options);
+    return openAnswer(id, await sync(payload), (options.keyPair ?? CLIENT).privateKey);
+  }
+
+  return { ...fake, handler, sync, run, create, execute, startExecution, calls: recording.calls, assumed, warnings, logs, slept, clock };
 }

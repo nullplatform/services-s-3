@@ -2,7 +2,11 @@
   "name": "Search objects",
   "slug": "search-objects",
   "type": "custom",
-  "annotations": {},
+  "annotations": {
+    "execution": "sync",
+    "persist_result": false,
+    "timeout_ms": 20000
+  },
   "retryable": false,
   "parallelize": true,
   "parameters": {
@@ -10,8 +14,7 @@
       "type": "object",
       "$schema": "http://json-schema.org/draft-07/schema#",
       "required": [
-        "query",
-        "reply_key"
+        "query"
       ],
       "uiSchema": {
         "type": "VerticalLayout",
@@ -58,12 +61,6 @@
           "title": "Limit",
           "minimum": 1,
           "maximum": 1000
-        },
-        "reply_key": {
-          "type": "string",
-          "title": "Reply key",
-          "pattern": "^[A-Za-z0-9_-]{43}$",
-          "description": "The X25519 public key (base64url, no padding) the S3 explorer made for this one action: the result is sealed to it. A public key, not a secret."
         }
       },
       "additionalProperties": false
@@ -73,14 +70,11 @@
   "results": {
     "schema": {
       "type": "object",
-      "required": [],
+      "required": [
+        "sealed"
+      ],
       "additionalProperties": false,
       "properties": {
-        "claim": {
-          "type": "string",
-          "title": "Claim",
-          "description": "The worker run that took the action (a random id): only the run whose claim is still stored reports its result."
-        },
         "sealed": {
           "type": "object",
           "title": "Sealed result",
@@ -108,20 +102,6 @@
             "ct": {
               "type": "string",
               "pattern": "^[A-Za-z0-9_-]+$"
-            }
-          }
-        },
-        "error": {
-          "type": "object",
-          "title": "Error",
-          "description": "Only the worker's code. The message and details are in the sealed result.",
-          "required": [
-            "code"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "code": {
-              "type": "string"
             }
           }
         }

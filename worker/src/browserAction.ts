@@ -17,7 +17,8 @@
  *   b. an action id is taken in this process before the first await.
  *   c. verify, from service-api only: the action is `pending` (`pending_create` = an approval holds
  *      it) and of this link; its specification is the link specification's own action of one of the
- *      seven slugs; the link is active (or updating); the action has no results yet (it never ran:
+ *      seven slugs, and not a sync one (ACTION_IS_SYNC: those run only through
+ *      syncAction.ts); the link is active (or updating); the action has no results yet (it never ran:
  *      ACTION_ALREADY_RUN, left as it is); the parameters follow the action's rules (protocol.ts) and
  *      the reads carry a usable `reply_key`; the action names its creator. Anything else is left
  *      alone (`ignored`), except refusals any run would make the same way (BAD_REQUEST,
@@ -43,8 +44,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { type HandlerConfig, checkOpen, checkPermission, checkWrites, describe, resolveRole, runOnTarget, scrub } from "./handler";
-import { type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
-import { type Action, type Command, CommandError, DELETE_ACTIONS, SEALED_ACTIONS, isBrowserAction, parseParameters } from "./protocol";
+import { type ActionSpecification, type Link, type LinkAction, type LinkActionReport, type Platform, PlatformError } from "./platform";
+import { type Action, type Command, CommandError, DELETE_ACTIONS, SEALED_ACTIONS, isBrowserAction, isSyncSpecification, parseParameters } from "./protocol";
 import { type AssumeRole, createAssumeRole } from "./role";
 import { type ObjectStore, StoreError } from "./s3";
 import { SEALED_MAX_BYTES, type Sealed, type SealedPayload, checkReplyKey, seal } from "./seal";
@@ -106,7 +107,7 @@ const DONE: Record<Action, string> = {
   "delete-folder": "the folder was deleted",
 };
 
-const codeOf = (error: unknown): string => (error instanceof CommandError || error instanceof PlatformError || error instanceof StoreError ? error.code : "WORKER");
+export const codeOf = (error: unknown): string => (error instanceof CommandError || error instanceof PlatformError || error instanceof StoreError ? error.code : "WORKER");
 
 /**
  * What the worker's log may say about an error: its code and status, and only for a failed call to
@@ -114,7 +115,7 @@ const codeOf = (error: unknown): string => (error instanceof CommandError || err
  * A refusal's message can quote a key or a prefix, and S3's or an unexpected error's could quote
  * anything, so they stay out.
  */
-function logText(error: unknown): string {
+export function logText(error: unknown): string {
   const { status, code, message: text } = describe(error);
   if (error instanceof PlatformError && status >= 500) return `${code} (${status}): ${text}`;
   return `${code} (${status})`;
@@ -128,7 +129,20 @@ function logText(error: unknown): string {
 const deleteFailureMessage = (error: unknown): string => (error instanceof CommandError ? error.message : `the delete failed (${codeOf(error)})`);
 
 /** Whether the worker can assume a link's role at all; without an account it is not the S3 browser's worker. */
-const hasLinkRoleAccount = (config: HandlerConfig): boolean => typeof config.linkRole?.accountId === "string" && config.linkRole.accountId.trim() !== "";
+export const hasLinkRoleAccount = (config: HandlerConfig): boolean => typeof config.linkRole?.accountId === "string" && config.linkRole.accountId.trim() !== "";
+
+/**
+ * The link action specification `specificationId` among the action specifications of the link's
+ * specification: from the cache, then fresh when the cache does not have it or, with `settled`
+ * given, has it in a state `settled` does not accept (a specification created or changed since).
+ * Never one a notification names.
+ */
+export async function actionSpecificationOf(platform: Platform, linkSpecificationId: string, specificationId: unknown, settled: (specification: ActionSpecification) => boolean = () => true): Promise<ActionSpecification | undefined> {
+  const find = (specifications: ActionSpecification[]) => specifications.find((specification) => specification.id === specificationId);
+  const cached = find(await platform.listLinkActionSpecifications(linkSpecificationId));
+  if (cached && settled(cached)) return cached;
+  return find(await platform.listLinkActionSpecifications(linkSpecificationId, { fresh: true }));
+}
 
 export function createBrowserActionHandler({ platform, store, config, assumeRole = createAssumeRole(), log = (text: string) => console.error(text), claimSettleMs = CLAIM_SETTLE_MS, sealMaxBytes = SEALED_MAX_BYTES }: BrowserActionOptions): BrowserActionHandler {
   // In this process, an action id is taken before the first await, so a second delivery while the
@@ -137,16 +151,10 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
   const claimed = new Set<string>();
   const settle = () => new Promise<void>((resolve) => setTimeout(resolve, claimSettleMs));
 
-  /** The link action specification `id` belongs to, from the cache, then fresh (a specification created since). */
-  async function actionSlugOf(linkSpecificationId: string, specificationId: unknown): Promise<string | undefined> {
-    const find = (specifications: Array<{ id: string; slug?: string }>) => specifications.find((specification) => specification.id === specificationId)?.slug;
-    return find(await platform.listLinkActionSpecifications(linkSpecificationId)) ?? find(await platform.listLinkActionSpecifications(linkSpecificationId, { fresh: true }));
-  }
-
   /**
    * The action as service-api has it: `pending`, of this link, of one of the S3 browser's action
-   * specifications of the link's own specification, on a link that is open, never run, with valid
-   * parameters (and a usable reply key for a read) and a creator.
+   * specifications of the link's own specification (not a sync one), on a link that is open,
+   * never run, with valid parameters (and a usable reply key for a read) and a creator.
    */
   async function verify(linkId: string, actionId: string): Promise<Verified> {
     const action: LinkAction = await platform.getLinkAction(linkId, actionId);
@@ -157,8 +165,11 @@ export function createBrowserActionHandler({ platform, store, config, assumeRole
     const link = await platform.getLink(linkId);
     if (!link.specification_id) throw new CommandError(`link ${linkId} names no specification`, 409, "LINK_NOT_READY");
     // By the specification's id, never by a slug the notification carries.
-    const slug = await actionSlugOf(link.specification_id, action.specification_id);
+    const specification = await actionSpecificationOf(platform, link.specification_id, action.specification_id);
+    const slug = specification?.slug;
     if (!isBrowserAction(slug)) throw new CommandError(`action ${actionId} is not one of the link's S3 browser actions`, 403, "NOT_A_BROWSER_ACTION");
+    // A sync action runs only through POST …/execute (syncAction.ts): never from this delivery, and never PATCHed here.
+    if (isSyncSpecification(specification)) throw new CommandError(`action ${actionId} is a sync action: it runs only through its execute call`, 409, "ACTION_IS_SYNC");
     checkOpen(link, linkId);
     // At most once: a run leaves its claim (or a refusal) in `results`, and service-api merges results
     // key by key, so no PATCH removes them. A `pending` action with results was set back to pending.

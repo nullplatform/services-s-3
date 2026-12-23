@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { SettingError, browserSettingsOf } from "../src/settings";
+import { SEARCH_BUDGET_MAX_MS, SettingError, browserSettingsOf } from "../src/settings";
 
 describe("the S3 browser's numeric settings", () => {
   test("unset or blank: the defaults, and no upload cap of its own (the handler's default applies)", () => {
@@ -38,7 +38,15 @@ describe("the S3 browser's numeric settings", () => {
       expect(() => browserSettingsOf({ [name]: "604801" })).toThrow(new SettingError(`${name} must be at most 604800 seconds, not 604801`));
     }
     // Not a presign lifetime: no such limit.
-    expect(browserSettingsOf({ S3_BROWSER_SEARCH_BUDGET_MS: "999999", S3_BROWSER_UPLOAD_MAX_BYTES: "999999999" })).toMatchObject({ searchBudgetMs: 999999, uploadMaxBytes: 999999999 });
+    expect(browserSettingsOf({ S3_BROWSER_UPLOAD_MAX_BYTES: "999999999" })).toMatchObject({ uploadMaxBytes: 999999999 });
+  });
+
+  test("the search budget is at most 10 s, half of what service-api waits for search-objects: longer is refused at startup", () => {
+    for (const value of ["10001", "20000", "60000"]) {
+      expect(() => browserSettingsOf({ S3_BROWSER_SEARCH_BUDGET_MS: value })).toThrow(new SettingError(`S3_BROWSER_SEARCH_BUDGET_MS must be at most 10000 milliseconds, not ${value}`));
+    }
+    expect(browserSettingsOf({ S3_BROWSER_SEARCH_BUDGET_MS: "10000" }).searchBudgetMs).toBe(10000);
+    expect(SEARCH_BUDGET_MAX_MS).toBe(10000);
   });
 
   test("the worker does not start with a setting that does not parse, and says which", async () => {
